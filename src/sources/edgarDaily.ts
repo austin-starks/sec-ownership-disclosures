@@ -24,7 +24,31 @@ export function edgarDailyFormIndexUrl(isoDate: string): string {
 }
 
 export function edgarArchiveUrl(fileName: string): string {
-  return `${EDGAR_ARCHIVES}/${fileName.replace(/^\/+/, "")}`;
+  const trimmed = fileName.trim();
+  if (!trimmed || trimmed.includes("\\") || trimmed.includes("\0")) {
+    throw new Error(`Invalid EDGAR archive path: "${fileName}"`);
+  }
+  const stripped = trimmed.replace(/^\/+/, "");
+  const segments = stripped.split("/");
+  if (
+    segments.length === 0 ||
+    segments.some((segment) => {
+      if (!segment || segment === "." || segment === "..") return true;
+      try {
+        const decoded = decodeURIComponent(segment);
+        return decoded === "." || decoded === ".." || decoded.includes("/") || decoded.includes("\\");
+      } catch {
+        return true;
+      }
+    })
+  ) {
+    throw new Error(`Invalid EDGAR archive path: "${fileName}"`);
+  }
+  const parsed = new URL(`${EDGAR_ARCHIVES}/${stripped}`);
+  if (parsed.origin !== "https://www.sec.gov" || !parsed.pathname.startsWith("/Archives/")) {
+    throw new Error(`Invalid EDGAR archive path: "${fileName}"`);
+  }
+  return parsed.toString();
 }
 
 export function isWeekendEdgarIndexDate(isoDate: string): boolean {

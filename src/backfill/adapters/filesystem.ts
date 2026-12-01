@@ -1,6 +1,6 @@
 import { promises as fs } from "fs";
 import { createHash } from "crypto";
-import { join } from "path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
 
 import type { DataStore, PutOptions, StoredObject } from "../ports";
 
@@ -14,14 +14,23 @@ export class FileDataStore implements DataStore {
   private readonly root: string;
 
   constructor(root: string) {
-    this.root = root;
+    this.root = resolve(root);
   }
 
   private pathFor(key: string): string {
-    if (key.startsWith("/") || key.includes("..")) {
+    if (!key || key.startsWith("/") || key.includes("\\") || key.includes("\0")) {
       throw new Error(`refusing escaped key ${JSON.stringify(key)}`);
     }
-    return join(this.root, key);
+    const segments = key.split("/");
+    if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
+      throw new Error(`refusing escaped key ${JSON.stringify(key)}`);
+    }
+    const target = resolve(this.root, key);
+    const rel = relative(this.root, target);
+    if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      throw new Error(`refusing escaped key ${JSON.stringify(key)}`);
+    }
+    return target;
   }
 
   async get(key: string): Promise<Buffer> {
@@ -34,20 +43,27 @@ export class FileDataStore implements DataStore {
 
   async put(key: string, body: Buffer, _options?: PutOptions): Promise<void> {
     const path = this.pathFor(key);
-    await fs.mkdir(join(path, ".."), { recursive: true });
+    await fs.mkdir(dirname(path), { recursive: true });
     await fs.writeFile(path, body);
   }
 
-  async putIfAbsent(key: string, body: Buffer, options?: PutOptions): Promise<boolean> {
-    if (await this.exists(key)) {
-      const current = await this.get(key);
-      if (createHash("sha256").update(current).digest("hex") !== createHash("sha256").update(body).digest("hex")) {
+  async putIfAbsent(key: string, body: Buffer, _options?: PutOptions): Promise<boolean> {
+    const path = this.pathFor(key);
+    await fs.mkdir(dirname(path), { recursive: true });
+    try {
+      await fs.writeFile(path, body, { flag: "wx" });
+      return true;
+    } catch (error) {
+      if ((error as { code?: string }).code !== "EEXIST") throw error;
+      const current = await fs.readFile(path);
+      if (
+        createHash("sha256").update(current).digest("hex") !==
+        createHash("sha256").update(body).digest("hex")
+      ) {
         throw new Error(`conflicting body for ${key}`);
       }
       return false;
     }
-    await this.put(key, body, options);
-    return true;
   }
 
   async list(prefix: string, limit?: number): Promise<StoredObject[]> {

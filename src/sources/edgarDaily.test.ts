@@ -31,6 +31,14 @@ describe("edgarArchiveUrl", () => {
     expect(edgarArchiveUrl("/edgar/data/1/2.txt")).toBe("https://www.sec.gov/Archives/edgar/data/1/2.txt");
     expect(edgarArchiveUrl("edgar/data/1/2.txt")).toBe("https://www.sec.gov/Archives/edgar/data/1/2.txt");
   });
+
+  it("rejects path traversal segments, encoded dot segments, and backslashes", () => {
+    expect(() => edgarArchiveUrl("../files/secret.txt")).toThrow(/Invalid EDGAR archive path/);
+    expect(() => edgarArchiveUrl("edgar/../../secret.txt")).toThrow(/Invalid EDGAR archive path/);
+    expect(() => edgarArchiveUrl("edgar/%2e%2e/secret.txt")).toThrow(/Invalid EDGAR archive path/);
+    expect(() => edgarArchiveUrl("edgar\\data\\1\\2.txt")).toThrow(/Invalid EDGAR archive path/);
+    expect(() => edgarArchiveUrl("")).toThrow(/Invalid EDGAR archive path/);
+  });
 });
 
 describe("fetchEdgarDailyFormIndex", () => {

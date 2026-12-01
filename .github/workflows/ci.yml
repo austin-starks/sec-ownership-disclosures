@@ -21,9 +21,9 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
-      - run: npm test
-      - run: npm audit --omit=dev --audit-level=high
       # Builds, runs the suite, and packs — so a release that would ship the
       # wrong files fails here rather than on npm, where a version cannot be
       # republished.
       - run: npm run verify:release
+      - run: npm run typecheck:examples
+      - run: npm audit --omit=dev --audit-level=high
