@@ -1,4 +1,4 @@
-import type { ThirteenFDatasetRows } from "./infoTable";
+import type { ThirteenFDatasetRows, ThirteenFFilingRow } from "./infoTable";
 
 import {
   THIRTEEN_F_DOLLARS_FROM,
@@ -6,7 +6,7 @@ import {
   reportsValueInThousands,
 } from "./thirteenFValueUnits";
 
-function filing(accession: string, filingDate: string) {
+function filing(accession: string, filingDate: string): ThirteenFFilingRow {
   return {
     accession,
     filingDate,
@@ -287,7 +287,7 @@ describe("the filing decides its own unit, with the date as a prior", () => {
     expect(report.overrodeDate).toBe(0);
   });
 
-  it("uses peer-CUSIP consensus to protect a sub-dime penny book in a multi-filing dataset", () => {
+  it("uses peer-CUSIP consensus across independent managers to protect a sub-dime penny book", () => {
     const cusips = ["111111101", "222222102", "333333103", "444444104", "555555105"];
     const pennyBook = (accession: string) =>
       cusips.map((cusip, idx) => ({
@@ -296,9 +296,9 @@ describe("the filing decides its own unit, with the date as a prior", () => {
       }));
     const rows = dataset(
       [
-        filing("PEER1", "2024-05-15"),
-        filing("PEER2", "2024-05-15"),
-        filing("SUBDIME", "2024-05-15"),
+        { ...filing("PEER1", "2024-05-15"), cik: "0000000001", periodOfReport: "2024-03-31" },
+        { ...filing("PEER2", "2024-05-15"), cik: "0000000002", periodOfReport: "2024-03-31" },
+        { ...filing("SUBDIME", "2024-05-15"), cik: "0000000003", periodOfReport: "2024-03-31" },
       ],
       [...pennyBook("PEER1"), ...pennyBook("PEER2"), ...pennyBook("SUBDIME")],
     );
@@ -308,6 +308,64 @@ describe("the filing decides its own unit, with the date as a prior", () => {
     expect(rows.holdings.every((h) => h.value! <= 8_000)).toBe(true);
     expect(report.scaled).toBe(0);
     expect(report.overrodeDate).toBe(0);
+  });
+
+  it("counts independent managers and never lets a manager's later amendment alter an earlier filing", () => {
+    const cusips = ["111111101", "222222102", "333333103", "444444104", "555555105"];
+    const thousandsBook = (accession: string) =>
+      cusips.map((cusip) => ({
+        ...shares(accession, 100, 2_000), // $50/share reported in thousands -> $100,000
+        cusip,
+      }));
+
+    // Baseline: two independent managers whose original reports both normalize to $100,000.
+    const originalsOnly = dataset(
+      [
+        { ...filing("M1-ORIG", "2024-05-15"), cik: "0000000001", periodOfReport: "2024-03-31" },
+        { ...filing("M2-ORIG", "2024-05-15"), cik: "0000000002", periodOfReport: "2024-03-31" },
+      ],
+      [...thousandsBook("M1-ORIG"), ...thousandsBook("M2-ORIG")],
+    );
+    normalizeThirteenFValuesToDollars(originalsOnly);
+    expect(originalsOnly.holdings.every((h) => h.value === 100_000)).toBe(true);
+
+    // Adding manager 1's later amendment must neither grant a second vote for CIK 1
+    // nor retroactively alter the earlier May 15 originals.
+    const withLaterAmendment = dataset(
+      [
+        { ...filing("M1-ORIG", "2024-05-15"), cik: "0000000001", periodOfReport: "2024-03-31" },
+        { ...filing("M2-ORIG", "2024-05-15"), cik: "0000000002", periodOfReport: "2024-03-31" },
+        {
+          ...filing("M1-AMEND", "2024-06-15"),
+          cik: "0000000001",
+          periodOfReport: "2024-03-31",
+          submissionType: "13F-HR/A",
+          isAmendment: true,
+        },
+      ],
+      [...thousandsBook("M1-ORIG"), ...thousandsBook("M2-ORIG"), ...thousandsBook("M1-AMEND")],
+    );
+    normalizeThirteenFValuesToDollars(withLaterAmendment);
+    const originalHoldings = withLaterAmendment.holdings.filter(
+      (h) => h.accession === "M1-ORIG" || h.accession === "M2-ORIG",
+    );
+    expect(originalHoldings.every((h) => h.value === 100_000)).toBe(true);
+
+    // Even a third independent manager filing later (2024-06-15) must not retroactively
+    // influence filings with an earlier availableAt (2024-05-15).
+    const withFuturePeer = dataset(
+      [
+        { ...filing("M1-ORIG", "2024-05-15"), cik: "0000000001", periodOfReport: "2024-03-31" },
+        { ...filing("M2-ORIG", "2024-05-15"), cik: "0000000002", periodOfReport: "2024-03-31" },
+        { ...filing("M3-LATE", "2024-06-15"), cik: "0000000003", periodOfReport: "2024-03-31" },
+      ],
+      [...thousandsBook("M1-ORIG"), ...thousandsBook("M2-ORIG"), ...thousandsBook("M3-LATE")],
+    );
+    normalizeThirteenFValuesToDollars(withFuturePeer);
+    const mayHoldings = withFuturePeer.holdings.filter(
+      (h) => h.accession === "M1-ORIG" || h.accession === "M2-ORIG",
+    );
+    expect(mayHoldings.every((h) => h.value === 100_000)).toBe(true);
   });
 
   it("still catches a genuine post-2023 thousands misreport even with one BRK.A-like outlier", () => {

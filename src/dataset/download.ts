@@ -17,6 +17,8 @@ const DEFAULT_REVISION = "main";
 const DEFAULT_TIMEOUT_MS = 120_000;
 const DEFAULT_RETRIES = 3;
 const DEFAULT_RETRY_DELAY_MS = 500;
+/** Floor throughput assumed only when a mock/custom response lacks a readable stream. */
+const FALLBACK_MIN_BYTES_PER_SECOND = 512 * 1024;
 
 /** Tables the snapshot may carry. A snapshot naming anything else is rejected. */
 export const SEC_OWNERSHIP_DATASET_TABLES = [
@@ -103,11 +105,20 @@ export interface DatasetDownloadResult {
   snapshot: SecOwnershipDatasetSnapshot;
 }
 
+interface DownloadBodyReader {
+  read(): Promise<{ done: boolean; value?: Uint8Array | undefined }>;
+  cancel?(reason?: unknown): Promise<unknown>;
+  releaseLock?(): void;
+}
+
 interface DownloadResponse {
   ok: boolean;
   status: number;
   statusText: string;
-  body?: { cancel?: () => Promise<unknown> } | null;
+  body?: {
+    getReader?: () => DownloadBodyReader;
+    cancel?: () => Promise<unknown>;
+  } | null;
   text(): Promise<string>;
   arrayBuffer(): Promise<ArrayBuffer>;
 }
@@ -124,7 +135,7 @@ export interface DownloadSecOwnershipDatasetOptions {
   /** One year, or every year the table publishes. */
   year?: number | undefined;
   revision?: string | undefined;
-  /** Per-request timeout in milliseconds (default: 120_000). */
+  /** Connection/header and stream-inactivity timeout in milliseconds (default: 120_000). */
   timeoutMs?: number | undefined;
   /** Retry attempts for transient 408/429/5xx/network failures (default: 3). */
   retries?: number | undefined;
@@ -247,24 +258,101 @@ function isRetryableHttpStatus(status: number): boolean {
   return status === 408 || status === 429 || status >= 500;
 }
 
+async function raceWithTimeout<T>(
+  work: Promise<T>,
+  timeoutMs: number,
+  onTimeout: () => Error,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // Prevent unhandled rejection if timeout settles first and the underlying work rejects later.
+  work.catch(() => undefined);
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(onTimeout()), timeoutMs);
+  });
+  try {
+    return await Promise.race([work, timeoutPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function readStreamWithInactivityTimeout(
+  reader: DownloadBodyReader,
+  controller: AbortController,
+  url: string,
+  timeoutMs: number,
+): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let rejectStall: ((error: Error) => void) | undefined;
+
+  const stallPromise = new Promise<never>((_resolve, reject) => {
+    rejectStall = reject;
+  });
+  stallPromise.catch(() => undefined);
+
+  const armTimer = (): void => {
+    if (timer !== undefined) clearTimeout(timer);
+    timer = setTimeout(() => {
+      controller.abort();
+      void reader.cancel?.().catch(() => undefined);
+      rejectStall?.(new Error(`download stalled for ${timeoutMs}ms: ${url}`));
+    }, timeoutMs);
+  };
+
+  const drain = async (): Promise<Buffer> => {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return Buffer.concat(chunks, totalBytes);
+      if (value && value.byteLength > 0) {
+        armTimer();
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+        totalBytes += value.byteLength;
+      }
+    }
+  };
+
+  armTimer();
+  const draining = drain();
+  draining.catch(() => undefined);
+  try {
+    return await Promise.race([draining, stallPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    reader.releaseLock?.();
+  }
+}
+
+function fallbackBodyTimeoutMs(timeoutMs: number, expectedBytes: number | undefined): number {
+  if (!expectedBytes || expectedBytes <= 0) return timeoutMs;
+  const sizeBasedMs = Math.ceil((expectedBytes / FALLBACK_MIN_BYTES_PER_SECOND) * 1000);
+  return Math.max(timeoutMs, sizeBasedMs);
+}
+
 async function attemptDownload<T>(
   url: string,
   formatHttpError: (status: number, statusText: string) => string,
-  readBody: (response: DownloadResponse) => Promise<T>,
+  decode: {
+    fromBuffer: (buffer: Buffer) => T;
+    fromResponseFallback: (response: DownloadResponse) => Promise<T>;
+  },
   fetcher: DatasetFetcher,
   timeoutMs: number,
+  expectedBytes: number | undefined,
 ): Promise<{ ok: true; value: T } | { ok: false; retryable: boolean; error: Error }> {
   const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => {
-      controller.abort();
-      reject(new Error(`request timed out after ${timeoutMs}ms: ${url}`));
-    }, timeoutMs);
-  });
+  try {
+    // Phase 1: bound connection + response headers by `timeoutMs`.
+    const response = await raceWithTimeout(
+      fetcher(url, { signal: controller.signal }),
+      timeoutMs,
+      () => {
+        controller.abort();
+        return new Error(`request timed out after ${timeoutMs}ms: ${url}`);
+      },
+    );
 
-  const run = async (): Promise<{ ok: true; value: T } | { ok: false; retryable: boolean; error: Error }> => {
-    const response = await fetcher(url, { signal: controller.signal });
     if (!response.ok) {
       await response.body?.cancel?.().catch(() => undefined);
       return {
@@ -273,44 +361,64 @@ async function attemptDownload<T>(
         error: new Error(formatHttpError(response.status, response.statusText)),
       };
     }
-    return { ok: true, value: await readBody(response) };
-  };
 
-  const pending = run();
-  // Prevent unhandled rejection if timeout settles first and the underlying fetch rejects later.
-  pending.catch(() => undefined);
-  try {
-    return await Promise.race([pending, timeoutPromise]);
+    // Phase 2: stream body with an inactivity/stall timeout that resets on every
+    // arriving chunk so large progressing files (e.g. 270+ MB Parquet shards)
+    // finish cleanly while stalled transfers still abort and retry.
+    if (typeof response.body?.getReader === "function") {
+      const buffer = await readStreamWithInactivityTimeout(
+        response.body.getReader(),
+        controller,
+        url,
+        timeoutMs,
+      );
+      return { ok: true, value: decode.fromBuffer(buffer) };
+    }
+
+    // Fallback when a custom/mock response exposes only `text()`/`arrayBuffer()`.
+    const bodyTimeout = fallbackBodyTimeoutMs(timeoutMs, expectedBytes);
+    const value = await raceWithTimeout(
+      decode.fromResponseFallback(response),
+      bodyTimeout,
+      () => {
+        controller.abort();
+        return new Error(`request timed out after ${bodyTimeout}ms: ${url}`);
+      },
+    );
+    return { ok: true, value };
   } catch (error) {
     return {
       ok: false,
       retryable: true,
       error: error instanceof Error ? error : new Error(String(error)),
     };
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
 async function downloadWithRetry<T>(
   url: string,
   formatHttpError: (status: number, statusText: string) => string,
-  readBody: (response: DownloadResponse) => Promise<T>,
+  decode: {
+    fromBuffer: (buffer: Buffer) => T;
+    fromResponseFallback: (response: DownloadResponse) => Promise<T>;
+  },
   options: {
     fetcher: DatasetFetcher;
     timeoutMs: number;
     retries: number;
     retryDelayMs: number;
   },
+  expectedBytes?: number,
 ): Promise<T> {
   let last: Error | null = null;
   for (let attempt = 0; attempt <= options.retries; attempt += 1) {
     const outcome = await attemptDownload(
       url,
       formatHttpError,
-      readBody,
+      decode,
       options.fetcher,
       options.timeoutMs,
+      expectedBytes,
     );
     if (outcome.ok) return outcome.value;
     if (!outcome.retryable) throw outcome.error;
@@ -353,7 +461,10 @@ export async function downloadSecOwnershipDataset(
     (status, statusText) =>
       `snapshot.json: HTTP ${status} ${statusText}. ` +
       `The dataset may not be published yet — build your own lake with sec-backfill instead.`,
-    (response) => response.text(),
+    {
+      fromBuffer: (buffer) => buffer.toString("utf8"),
+      fromResponseFallback: (response) => response.text(),
+    },
     requestOptions,
   );
   const snapshot = parseSecOwnershipDatasetSnapshot(JSON.parse(snapshotText));
@@ -408,8 +519,12 @@ export async function downloadSecOwnershipDataset(
     const body = await downloadWithRetry(
       datasetUrl(dataset, revision, file.publicPath),
       (status, statusText) => `${file.publicPath}: HTTP ${status} ${statusText}`,
-      async (response) => Buffer.from(await response.arrayBuffer()),
+      {
+        fromBuffer: (buffer) => buffer,
+        fromResponseFallback: async (response) => Buffer.from(await response.arrayBuffer()),
+      },
       requestOptions,
+      file.size,
     );
     const digest = createHash("sha256").update(body).digest("hex");
     if (digest !== file.sha256) {

@@ -46,8 +46,8 @@ const IMPLAUSIBLE_IF_THOUSANDS_P75 = 1;
 /** At most 5% of share rows may exceed $5.00 ($5,000/share if scaled) in a thousands filing (allows rare BRK.A/NVR). */
 const MAX_SHARE_OVER_THOUSANDS_LIMIT = 0.05;
 const MIN_ROWS_TO_JUDGE = 5;
-/** Distinct accessions holding a CUSIP required before peer median can anchor its dollar price. */
-const MIN_PEER_ACCESSIONS = 3;
+/** Independent peer managers (excluding the filing's own CIK) required per CUSIP. */
+const MIN_INDEPENDENT_PEERS = 2;
 /** Peer-matched CUSIPs required to settle a filing's unit against peer managers. */
 const MIN_PEER_MATCHES = 3;
 const PLACEHOLDER_CUSIP = "000000000";
@@ -72,6 +72,53 @@ function isOrdinaryShareHolding(holding: ThirteenFHoldingRow): boolean {
   return Boolean(holding.value && holding.value > 0 && holding.sharesAmount && holding.sharesAmount > 0);
 }
 
+function reportingPeriodKey(filing: ThirteenFFilingRow): string {
+  return filing.periodOfReport ?? filing.reportCalendarOrQuarter ?? "";
+}
+
+function filingsByAccession(filings: readonly ThirteenFFilingRow[]): Map<string, ThirteenFFilingRow> {
+  const byAccession = new Map<string, ThirteenFFilingRow>();
+  for (const filing of filings) {
+    if (!byAccession.has(filing.accession)) byAccession.set(filing.accession, filing);
+  }
+  return byAccession;
+}
+
+interface SortedPeerPool {
+  prices: readonly number[];
+  indexByCik: ReadonlyMap<string, number>;
+}
+
+function buildSortedPeerPool(byCik: ReadonlyMap<string, number>): SortedPeerPool {
+  const ordered = [...byCik.entries()].sort((left, right) => left[1] - right[1]);
+  const prices: number[] = [];
+  const indexByCik = new Map<string, number>();
+  ordered.forEach(([cik, price], index) => {
+    prices.push(price);
+    indexByCik.set(cik, index);
+  });
+  return { prices, indexByCik };
+}
+
+/**
+ * Exact peer median for a CUSIP excluding `excludeCik` in O(1) over a pre-sorted pool.
+ * For an even peer count, uses the geometric mean of the two middle values so two
+ * peers disagreeing by 1000x land in the ambiguous band rather than picking a side.
+ */
+function peerMedianExcludingCik(pool: SortedPeerPool, excludeCik: string): number | null {
+  const excludedIndex = pool.indexByCik.get(excludeCik);
+  const count = excludedIndex === undefined ? pool.prices.length : pool.prices.length - 1;
+  if (count < MIN_INDEPENDENT_PEERS) return null;
+  const at = (virtualIndex: number): number =>
+    excludedIndex !== undefined && virtualIndex >= excludedIndex
+      ? pool.prices[virtualIndex + 1]!
+      : pool.prices[virtualIndex]!;
+  if (count % 2 === 1) return at(Math.floor(count / 2));
+  const low = at(count / 2 - 1);
+  const high = at(count / 2);
+  return Math.sqrt(low * high);
+}
+
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
@@ -87,25 +134,10 @@ export function reportsValueInThousands(filingDate: string | null | undefined): 
   return day < THIRTEEN_F_DOLLARS_FROM;
 }
 
-function filingDatesByAccession(filings: readonly ThirteenFFilingRow[]): Map<string, string> {
-  const byAccession = new Map<string, string>();
-  for (const filing of filings) {
-    if (!byAccession.has(filing.accession)) byAccession.set(filing.accession, filing.filingDate);
-  }
-  return byAccession;
-}
-
-/**
- * Rewrite `value` to whole dollars in place, for a freshly parsed dataset.
- *
- * NOT idempotent: a second pass scales by a million. Call it once per parse of
- * a raw archive, never against rows read back from a published shard — which is
- * why the repair republish uses `--rebuild` instead of merging.
- */
 export function normalizeThirteenFValuesToDollars(
   rows: ThirteenFDatasetRows,
 ): ValueNormalizationReport {
-  const filingDates = filingDatesByAccession(rows.filings);
+  const filingMap = filingsByAccession(rows.filings);
   const report: ValueNormalizationReport = {
     scaled: 0,
     untouched: 0,
@@ -113,6 +145,12 @@ export function normalizeThirteenFValuesToDollars(
     overrodeDate: 0,
     decidedByDateAlone: 0,
   };
+
+  // Validate every filingDate upfront (lexical date rule throws on non-ISO dates).
+  const byDateByAccession = new Map<string, boolean>();
+  for (const [accession, filing] of filingMap) {
+    byDateByAccession.set(accession, reportsValueInThousands(filing.filingDate));
+  }
 
   // Only ordinary common-share rows: principal amounts, options, and warrants
   // are not common-share counts/prices and would poison the median.
@@ -125,7 +163,7 @@ export function normalizeThirteenFValuesToDollars(
     prices.push(impliedPrice);
     impliedPrices.set(holding.accession, prices);
 
-    if (holding.cusip && holding.cusip !== PLACEHOLDER_CUSIP && filingDates.has(holding.accession)) {
+    if (holding.cusip && holding.cusip !== PLACEHOLDER_CUSIP && filingMap.has(holding.accession)) {
       let byCusip = accessionCusipPrices.get(holding.accession);
       if (!byCusip) {
         byCusip = new Map<string, number[]>();
@@ -137,87 +175,136 @@ export function normalizeThirteenFValuesToDollars(
     }
   }
 
-  // Date-prior dollar price per CUSIP across distinct filings in the dataset.
-  // When >= 3 filings hold a CUSIP, its median across peers settles penny-stock
-  // books vs thousands-misreports cleanly in O(N log N) total.
-  const peerPricesByCusip = new Map<string, number[]>();
   const filingCusipMedians = new Map<string, Map<string, number>>();
   for (const [accession, byCusip] of accessionCusipPrices) {
-    const filingDate = filingDates.get(accession);
-    if (!filingDate) continue;
-    const byDate = reportsValueInThousands(filingDate);
     const medians = new Map<string, number>();
     for (const [cusip, list] of byCusip) {
       const rawMedian = median(list);
-      if (rawMedian === null) continue;
-      medians.set(cusip, rawMedian);
-      const dollarPrior = byDate ? rawMedian * THOUSANDS_TO_DOLLARS : rawMedian;
-      const peers = peerPricesByCusip.get(cusip) ?? [];
-      peers.push(dollarPrior);
-      peerPricesByCusip.set(cusip, peers);
+      if (rawMedian !== null) medians.set(cusip, rawMedian);
     }
     filingCusipMedians.set(accession, medians);
   }
-  const peerMedianByCusip = new Map<string, number>();
-  for (const [cusip, peers] of peerPricesByCusip) {
-    if (peers.length < MIN_PEER_ACCESSIONS) continue;
-    const peerMedian = median(peers);
-    if (peerMedian !== null && peerMedian > 0) peerMedianByCusip.set(cusip, peerMedian);
+
+  // Sweep filings within each reporting period in ascending `availableAt` order.
+  // Each independent manager (`cik`) holds at most ONE vote per (period, cusip),
+  // updated to its latest observation knowable at `availableAt <= filing.availableAt`.
+  // Future filings and amendments never retroactively alter earlier filings, and a
+  // manager's own amendments never give it a second vote or vote on itself.
+  const filingsByPeriod = new Map<string, ThirteenFFilingRow[]>();
+  for (const filing of filingMap.values()) {
+    const period = reportingPeriodKey(filing);
+    const list = filingsByPeriod.get(period) ?? [];
+    list.push(filing);
+    filingsByPeriod.set(period, list);
   }
 
   const scaleByAccession = new Map<string, boolean>();
   const sourceByAccession = new Map<string, string>();
-  for (const [accession, filingDate] of filingDates) {
-    const byDate = reportsValueInThousands(filingDate);
-    const cusipMedians = filingCusipMedians.get(accession);
-    if (cusipMedians && peerMedianByCusip.size > 0) {
-      const ratios: number[] = [];
-      for (const [cusip, rawPrice] of cusipMedians) {
-        const peerDollar = peerMedianByCusip.get(cusip);
-        if (peerDollar !== undefined) ratios.push(rawPrice / peerDollar);
+  for (const periodFilings of filingsByPeriod.values()) {
+    periodFilings.sort(
+      (left, right) =>
+        left.availableAt.getTime() - right.availableAt.getTime() ||
+        left.accession.localeCompare(right.accession),
+    );
+    const latestByCusipAndCik = new Map<string, Map<string, number>>();
+
+    let batchStart = 0;
+    while (batchStart < periodFilings.length) {
+      const batchTime = periodFilings[batchStart]!.availableAt.getTime();
+      let batchEnd = batchStart + 1;
+      while (
+        batchEnd < periodFilings.length &&
+        periodFilings[batchEnd]!.availableAt.getTime() === batchTime
+      ) {
+        batchEnd += 1;
       }
-      if (ratios.length >= MIN_PEER_MATCHES) {
-        const medianRatio = median(ratios)!;
-        if (medianRatio >= 0.2 && medianRatio <= 5) {
-          if (byDate) report.overrodeDate += 1;
-          scaleByAccession.set(accession, false);
-          sourceByAccession.set(accession, "median");
+
+      // Incorporate all filings knowable at `batchTime` (latest per CIK per CUSIP).
+      for (let i = batchStart; i < batchEnd; i += 1) {
+        const filing = periodFilings[i]!;
+        const byDate = byDateByAccession.get(filing.accession)!;
+        const medians = filingCusipMedians.get(filing.accession);
+        if (!medians) continue;
+        for (const [cusip, rawMedian] of medians) {
+          const dollarPrior = byDate ? rawMedian * THOUSANDS_TO_DOLLARS : rawMedian;
+          let byCik = latestByCusipAndCik.get(cusip);
+          if (!byCik) {
+            byCik = new Map<string, number>();
+            latestByCusipAndCik.set(cusip, byCik);
+          }
+          byCik.set(filing.cik, dollarPrior);
+        }
+      }
+
+      // Cache sorted peer pools lazily for CUSIPs queried in this `batchTime` slice.
+      const sortedPoolCache = new Map<string, SortedPeerPool | null>();
+      const getPeerPool = (cusip: string): SortedPeerPool | null => {
+        if (sortedPoolCache.has(cusip)) return sortedPoolCache.get(cusip) ?? null;
+        const byCik = latestByCusipAndCik.get(cusip);
+        const pool = byCik && byCik.size >= MIN_INDEPENDENT_PEERS ? buildSortedPeerPool(byCik) : null;
+        sortedPoolCache.set(cusip, pool);
+        return pool;
+      };
+
+      for (let i = batchStart; i < batchEnd; i += 1) {
+        const filing = periodFilings[i]!;
+        const { accession, cik } = filing;
+        const byDate = byDateByAccession.get(accession)!;
+        const cusipMedians = filingCusipMedians.get(accession);
+        if (cusipMedians) {
+          const ratios: number[] = [];
+          for (const [cusip, rawPrice] of cusipMedians) {
+            const pool = getPeerPool(cusip);
+            if (!pool) continue;
+            const peerDollar = peerMedianExcludingCik(pool, cik);
+            if (peerDollar !== null && peerDollar > 0) ratios.push(rawPrice / peerDollar);
+          }
+          if (ratios.length >= MIN_PEER_MATCHES) {
+            const medianRatio = median(ratios)!;
+            if (medianRatio >= 0.2 && medianRatio <= 5) {
+              if (byDate) report.overrodeDate += 1;
+              scaleByAccession.set(accession, false);
+              sourceByAccession.set(accession, "median");
+              continue;
+            }
+            if (medianRatio >= 0.0002 && medianRatio <= 0.005) {
+              if (!byDate) report.overrodeDate += 1;
+              scaleByAccession.set(accession, true);
+              sourceByAccession.set(accession, "median");
+              continue;
+            }
+          }
+        }
+
+        const prices = impliedPrices.get(accession) ?? [];
+        if (prices.length < MIN_ROWS_TO_JUDGE) {
+          report.decidedByDateAlone += 1;
+          scaleByAccession.set(accession, byDate);
+          sourceByAccession.set(accession, "date");
           continue;
         }
-        if (medianRatio >= 0.0002 && medianRatio <= 0.005) {
-          if (!byDate) report.overrodeDate += 1;
-          scaleByAccession.set(accession, true);
-          sourceByAccession.set(accession, "median");
-          continue;
-        }
+
+        const sorted = [...prices].sort((a, b) => a - b);
+        const implied = sorted[Math.floor(sorted.length / 2)]!;
+        const p25 = quantileOfSorted(sorted, 0.25);
+        const p75 = quantileOfSorted(sorted, 0.75);
+        const overThousandsLimitShare =
+          sorted.filter((price) => price > IMPLAUSIBLE_IF_THOUSANDS).length / sorted.length;
+
+        // The data overrides the date prior only when the prior is absurd AND the
+        // alternative unit produces a coherent price distribution across the book.
+        const contradicted = byDate
+          ? implied > IMPLAUSIBLE_IF_THOUSANDS && p25 >= IMPLAUSIBLE_IF_DOLLARS
+          : implied < IMPLAUSIBLE_IF_DOLLARS &&
+            p75 <= IMPLAUSIBLE_IF_THOUSANDS_P75 &&
+            overThousandsLimitShare <= MAX_SHARE_OVER_THOUSANDS_LIMIT;
+        if (contradicted) report.overrodeDate += 1;
+        scaleByAccession.set(accession, contradicted ? !byDate : byDate);
+        sourceByAccession.set(accession, "median");
       }
+
+      batchStart = batchEnd;
     }
-
-    const prices = impliedPrices.get(accession) ?? [];
-    if (prices.length < MIN_ROWS_TO_JUDGE) {
-      report.decidedByDateAlone += 1;
-      scaleByAccession.set(accession, byDate);
-      sourceByAccession.set(accession, "date");
-      continue;
-    }
-
-    const sorted = [...prices].sort((a, b) => a - b);
-    const implied = sorted[Math.floor(sorted.length / 2)]!;
-    const p25 = quantileOfSorted(sorted, 0.25);
-    const p75 = quantileOfSorted(sorted, 0.75);
-    const overThousandsLimitShare =
-      sorted.filter((price) => price > IMPLAUSIBLE_IF_THOUSANDS).length / sorted.length;
-
-    // The data overrides the date prior only when the prior is absurd AND the
-    // alternative unit produces a coherent price distribution across the book.
-    const contradicted = byDate
-      ? implied > IMPLAUSIBLE_IF_THOUSANDS && p25 >= IMPLAUSIBLE_IF_DOLLARS
-      : implied < IMPLAUSIBLE_IF_DOLLARS &&
-        p75 <= IMPLAUSIBLE_IF_THOUSANDS_P75 &&
-        overThousandsLimitShare <= MAX_SHARE_OVER_THOUSANDS_LIMIT;
-    if (contradicted) report.overrodeDate += 1;
-    scaleByAccession.set(accession, contradicted ? !byDate : byDate);
-    sourceByAccession.set(accession, "median");
   }
 
   for (const holding of rows.holdings as ThirteenFHoldingRow[]) {

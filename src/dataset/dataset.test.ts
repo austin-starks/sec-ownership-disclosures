@@ -268,6 +268,125 @@ describe("downloadSecOwnershipDataset", () => {
     expect(signals).toHaveLength(2);
     expect(signals.every((signal) => signal.aborted)).toBe(true);
   });
+
+  it("allows a slow, steadily progressing streamed body exceeding timeoutMs to finish", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "sec-dataset-slow-stream-"));
+    const chunks = [
+      Buffer.from("chunk-1-"),
+      Buffer.from("chunk-2-"),
+      Buffer.from("chunk-3-"),
+      Buffer.from("chunk-4-"),
+      Buffer.from("chunk-5"),
+    ];
+    const fullBody = Buffer.concat(chunks);
+    const snapshot = snapshotFor(fullBody);
+    const snapshotPayload = Buffer.from(JSON.stringify(snapshot));
+
+    const result = await downloadSecOwnershipDataset({
+      destination,
+      timeoutMs: 40,
+      retries: 0,
+      retryDelayMs: 1,
+      fetcher: async (url) => {
+        if (url.endsWith("snapshot.json")) {
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            text: async () => snapshotPayload.toString("utf8"),
+            arrayBuffer: async () =>
+              snapshotPayload.buffer.slice(
+                snapshotPayload.byteOffset,
+                snapshotPayload.byteOffset + snapshotPayload.byteLength,
+              ) as ArrayBuffer,
+          };
+        }
+        // Emits 5 chunks 15ms apart (~75ms total > 40ms timeoutMs).
+        let index = 0;
+        const body = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            if (index >= chunks.length) {
+              controller.close();
+              return;
+            }
+            await new Promise((resolveDelay) => setTimeout(resolveDelay, 15));
+            controller.enqueue(new Uint8Array(chunks[index]!));
+            index += 1;
+          },
+        });
+        return {
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          body,
+          text: async () => {
+            throw new Error("should stream via body.getReader()");
+          },
+          arrayBuffer: async () => {
+            throw new Error("should stream via body.getReader()");
+          },
+        };
+      },
+    });
+
+    expect(result.downloadedFiles).toBe(1);
+    expect(await readFile(join(destination, "data/insider_transactions/2024.parquet"))).toEqual(fullBody);
+  });
+
+  it("times out and aborts a stream that stalls mid-download", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "sec-dataset-stalled-stream-"));
+    const fullBody = Buffer.from("never-finishes");
+    const snapshot = snapshotFor(fullBody);
+    const snapshotPayload = Buffer.from(JSON.stringify(snapshot));
+    const fileSignals: AbortSignal[] = [];
+
+    await expect(
+      downloadSecOwnershipDataset({
+        destination,
+        timeoutMs: 30,
+        retries: 1,
+        retryDelayMs: 1,
+        fetcher: async (url, init) => {
+          if (url.endsWith("snapshot.json")) {
+            return {
+              ok: true,
+              status: 200,
+              statusText: "OK",
+              text: async () => snapshotPayload.toString("utf8"),
+              arrayBuffer: async () =>
+                snapshotPayload.buffer.slice(
+                  snapshotPayload.byteOffset,
+                  snapshotPayload.byteOffset + snapshotPayload.byteLength,
+                ) as ArrayBuffer,
+            };
+          }
+          if (init?.signal) fileSignals.push(init.signal);
+          let sentFirst = false;
+          const body = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (!sentFirst) {
+                sentFirst = true;
+                controller.enqueue(new Uint8Array(Buffer.from("partial")));
+                return;
+              }
+              return new Promise(() => undefined);
+            },
+          });
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            body,
+            text: async () => "",
+            arrayBuffer: async () => new ArrayBuffer(0),
+          };
+        },
+      }),
+    ).rejects.toThrow(/stalled/);
+
+    expect(fileSignals).toHaveLength(2);
+    expect(fileSignals.every((signal) => signal.aborted)).toBe(true);
+  });
 });
 
 describe("materializeSecOwnershipSqlite", () => {
