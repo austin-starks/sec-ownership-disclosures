@@ -1,8 +1,10 @@
 import { promises as fs } from "fs";
-import { createHash } from "crypto";
+import { randomUUID } from "crypto";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
 
 import type { DataStore, PutOptions, StoredObject } from "../ports";
+
+const stagingName = /^\.sec-upload-[0-9a-f-]{36}\.partial$/;
 
 /**
  * A `DataStore` on the local filesystem, for dry runs, tests, and laptop
@@ -42,27 +44,38 @@ export class FileDataStore implements DataStore {
   }
 
   async put(key: string, body: Buffer, _options?: PutOptions): Promise<void> {
-    const path = this.pathFor(key);
-    await fs.mkdir(dirname(path), { recursive: true });
-    await fs.writeFile(path, body);
+    await this.publish(key, body, true);
   }
 
   async putIfAbsent(key: string, body: Buffer, _options?: PutOptions): Promise<boolean> {
+    return this.publish(key, body, false);
+  }
+
+  private async publish(key: string, body: Buffer, overwrite: boolean): Promise<boolean> {
     const path = this.pathFor(key);
     await fs.mkdir(dirname(path), { recursive: true });
+    const staged = join(dirname(path), `.sec-upload-${randomUUID()}.partial`);
+    const handle = await fs.open(staged, "wx");
     try {
-      await fs.writeFile(path, body, { flag: "wx" });
-      return true;
-    } catch (error) {
-      if ((error as { code?: string }).code !== "EEXIST") throw error;
-      const current = await fs.readFile(path);
-      if (
-        createHash("sha256").update(current).digest("hex") !==
-        createHash("sha256").update(body).digest("hex")
-      ) {
-        throw new Error(`conflicting body for ${key}`);
+      try {
+        await handle.writeFile(body);
+      } finally {
+        await handle.close();
       }
-      return false;
+      if (overwrite) {
+        await fs.rename(staged, path);
+        return true;
+      }
+      try {
+        await fs.link(staged, path);
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        if (!(await fs.readFile(path)).equals(body)) throw new Error(`conflicting body for ${key}`);
+        return false;
+      }
+    } finally {
+      await fs.rm(staged, { force: true });
     }
   }
 
@@ -72,6 +85,7 @@ export class FileDataStore implements DataStore {
       if (limit !== undefined && found.length >= limit) return;
       const entries = await fs.readdir(dir, { withFileTypes: true });
       for (const entry of entries) {
+        if (stagingName.test(entry.name)) continue;
         const entryRel = rel ? `${rel}/${entry.name}` : entry.name;
         if (entry.isDirectory()) {
           await walk(join(dir, entry.name), entryRel);

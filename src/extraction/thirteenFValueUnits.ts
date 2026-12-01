@@ -78,7 +78,7 @@ function reportingPeriodKey(filing: ThirteenFFilingRow): string {
 }
 
 function isAlreadyNormalized(holding: ThirteenFHoldingRow): boolean {
-  return holding.valueUnitSource !== null && holding.valueUnitSource !== undefined;
+  return holding.valueUnitSource != null && holding.valueUnitSource !== "unknown";
 }
 
 function filingsByAccession(filings: readonly ThirteenFFilingRow[]): Map<string, ThirteenFFilingRow> {
@@ -164,9 +164,7 @@ export function normalizeThirteenFValuesToDollars(
   for (const holding of rows.holdings as ThirteenFHoldingRow[]) {
     if (holding.value === null || holding.value === undefined) continue;
     if (isAlreadyNormalized(holding)) {
-      if (holding.valueUnitSource !== "unknown") {
-        alreadyNormalizedDollarAccessions.add(holding.accession);
-      }
+      alreadyNormalizedDollarAccessions.add(holding.accession);
     } else {
       unnormalizedAccessions.add(holding.accession);
     }
@@ -182,8 +180,7 @@ export function normalizeThirteenFValuesToDollars(
     const useForAccession = unnormalizedAccessions.has(holding.accession)
       ? !isAlreadyNormalized(holding)
       : alreadyNormalizedDollarAccessions.has(holding.accession) &&
-        isAlreadyNormalized(holding) &&
-        holding.valueUnitSource !== "unknown";
+        isAlreadyNormalized(holding);
     if (!useForAccession) continue;
 
     const impliedPrice = holding.value! / holding.sharesAmount!;

@@ -25,7 +25,7 @@ describe("FileDataStore", () => {
   it("writes atomically in putIfAbsent, handles concurrent callers, and rejects conflicting bodies", async () => {
     const root = await mkdtemp(join(tmpdir(), "sec-fs-put-if-absent-"));
     const store = new FileDataStore(root);
-    const body = Buffer.from("identical-payload");
+    const body = Buffer.alloc(16 * 1024 * 1024, 42);
 
     const results = await Promise.all([
       store.putIfAbsent("raw/item.bin", body),
@@ -35,7 +35,8 @@ describe("FileDataStore", () => {
 
     expect(results.filter(Boolean)).toHaveLength(1);
     expect(results.filter((created) => !created)).toHaveLength(2);
-    expect(await store.get("raw/item.bin")).toEqual(body);
+    expect((await store.get("raw/item.bin")).equals(body)).toBe(true);
+    expect((await store.list("")).map((object) => object.key)).toEqual(["raw/item.bin"]);
 
     await expect(
       store.putIfAbsent("raw/item.bin", Buffer.from("different-payload")),

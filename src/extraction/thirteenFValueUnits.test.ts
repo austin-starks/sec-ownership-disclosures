@@ -115,6 +115,16 @@ describe("normalizeThirteenFValuesToDollars", () => {
     expect(report.untouched).toBe(0);
   });
 
+  it("retries unresolved holdings after their filing arrives and scales them once", () => {
+    const missing = dataset([], [holding("LATE", 7)]);
+    expect(normalizeThirteenFValuesToDollars(missing).unresolvedFilingDate).toBe(1);
+    expect(normalizeThirteenFValuesToDollars(missing).unresolvedFilingDate).toBe(1);
+    const enriched = { ...missing, filings: dataset([filing("LATE", "2019-08-14")], []).filings };
+    expect(normalizeThirteenFValuesToDollars(enriched).scaled).toBe(1);
+    expect(normalizeThirteenFValuesToDollars(enriched).scaled).toBe(0);
+    expect(enriched.holdings[0]).toMatchObject({ value: 7_000, valueUnitSource: "date" });
+  });
+
   it("is idempotent: a second pass skips rows that already carry valueUnitSource", () => {
     const rows = dataset([filing("A", "2019-08-14")], [holding("A", 7)]);
 
