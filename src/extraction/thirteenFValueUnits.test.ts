@@ -1,4 +1,4 @@
-import type { ThirteenFDatasetRows } from "./infoTable";
+import type { ThirteenFDatasetRows, ThirteenFFilingRow } from "./infoTable";
 
 import {
   THIRTEEN_F_DOLLARS_FROM,
@@ -6,7 +6,7 @@ import {
   reportsValueInThousands,
 } from "./thirteenFValueUnits";
 
-function filing(accession: string, filingDate: string) {
+function filing(accession: string, filingDate: string): ThirteenFFilingRow {
   return {
     accession,
     filingDate,
@@ -222,5 +222,164 @@ describe("the filing decides its own unit, with the date as a prior", () => {
 
     expect(report.scaled).toBe(0);
     expect(report.overrodeDate).toBe(0);
+  });
+
+  it("does not multiply a 2023+ whole-dollar penny-priced book by 1000", () => {
+    // Sub-$0.50 microcap book reported cleanly in whole dollars: previously
+    // triggered the < $0.50 override and inflated every holding 1000x.
+    const rows = dataset(
+      [filing("PENNYBOOK", "2024-05-15")],
+      [
+        shares("PENNYBOOK", 18_000, 100_000), // $0.18
+        shares("PENNYBOOK", 25_000, 100_000), // $0.25
+        shares("PENNYBOOK", 32_000, 100_000), // $0.32
+        shares("PENNYBOOK", 40_000, 100_000), // $0.40
+        shares("PENNYBOOK", 48_000, 100_000), // $0.48
+      ],
+    );
+
+    const report = normalizeThirteenFValuesToDollars(rows);
+
+    expect(rows.holdings.map((h) => h.value)).toEqual([18_000, 25_000, 32_000, 40_000, 48_000]);
+    expect(report.scaled).toBe(0);
+    expect(report.overrodeDate).toBe(0);
+  });
+
+  it("does not override a mixed penny-and-normal 2023+ book even when the median is below $0.15", () => {
+    // Three sub-dime holdings pull the median to $0.10, but scaling by 1000
+    // would turn the $15 and $40 holdings into $15,000 and $40,000/share.
+    const rows = dataset(
+      [filing("MIXED", "2024-05-15")],
+      [
+        shares("MIXED", 5_000, 100_000),   // $0.05
+        shares("MIXED", 8_000, 100_000),   // $0.08
+        shares("MIXED", 10_000, 100_000),  // $0.10
+        shares("MIXED", 150_000, 10_000),  // $15.00
+        shares("MIXED", 400_000, 10_000),  // $40.00
+      ],
+    );
+
+    const report = normalizeThirteenFValuesToDollars(rows);
+
+    expect(rows.holdings[0]!.value).toBe(5_000);
+    expect(rows.holdings[4]!.value).toBe(400_000);
+    expect(report.scaled).toBe(0);
+    expect(report.overrodeDate).toBe(0);
+  });
+
+  it("ignores warrant and right rows when inferring common-share implied prices", () => {
+    const rows = dataset(
+      [filing("WARRANTS", "2024-05-15")],
+      [
+        { ...shares("WARRANTS", 5_000, 100_000), titleOfClass: "WT" },
+        { ...shares("WARRANTS", 6_000, 100_000), titleOfClass: "WARRANT" },
+        { ...shares("WARRANTS", 7_000, 100_000), titleOfClass: "COM *W EXP 01/01/2028" },
+        { ...shares("WARRANTS", 8_000, 100_000), titleOfClass: "RIGHTS" },
+        { ...shares("WARRANTS", 9_000, 100_000), titleOfClass: "WTS" },
+      ],
+    );
+
+    const report = normalizeThirteenFValuesToDollars(rows);
+
+    expect(rows.holdings[0]!.value).toBe(5_000);
+    expect(report.scaled).toBe(0);
+    expect(report.decidedByDateAlone).toBe(1);
+    expect(report.overrodeDate).toBe(0);
+  });
+
+  it("uses peer-CUSIP consensus across independent managers to protect a sub-dime penny book", () => {
+    const cusips = ["111111101", "222222102", "333333103", "444444104", "555555105"];
+    const pennyBook = (accession: string) =>
+      cusips.map((cusip, idx) => ({
+        ...shares(accession, (idx + 4) * 1_000, 100_000), // $0.04 .. $0.08
+        cusip,
+      }));
+    const rows = dataset(
+      [
+        { ...filing("PEER1", "2024-05-15"), cik: "0000000001", periodOfReport: "2024-03-31" },
+        { ...filing("PEER2", "2024-05-15"), cik: "0000000002", periodOfReport: "2024-03-31" },
+        { ...filing("SUBDIME", "2024-05-15"), cik: "0000000003", periodOfReport: "2024-03-31" },
+      ],
+      [...pennyBook("PEER1"), ...pennyBook("PEER2"), ...pennyBook("SUBDIME")],
+    );
+
+    const report = normalizeThirteenFValuesToDollars(rows);
+
+    expect(rows.holdings.every((h) => h.value! <= 8_000)).toBe(true);
+    expect(report.scaled).toBe(0);
+    expect(report.overrodeDate).toBe(0);
+  });
+
+  it("counts independent managers and never lets a manager's later amendment alter an earlier filing", () => {
+    const cusips = ["111111101", "222222102", "333333103", "444444104", "555555105"];
+    const thousandsBook = (accession: string) =>
+      cusips.map((cusip) => ({
+        ...shares(accession, 100, 2_000), // $50/share reported in thousands -> $100,000
+        cusip,
+      }));
+
+    // Baseline: two independent managers whose original reports both normalize to $100,000.
+    const originalsOnly = dataset(
+      [
+        { ...filing("M1-ORIG", "2024-05-15"), cik: "0000000001", periodOfReport: "2024-03-31" },
+        { ...filing("M2-ORIG", "2024-05-15"), cik: "0000000002", periodOfReport: "2024-03-31" },
+      ],
+      [...thousandsBook("M1-ORIG"), ...thousandsBook("M2-ORIG")],
+    );
+    normalizeThirteenFValuesToDollars(originalsOnly);
+    expect(originalsOnly.holdings.every((h) => h.value === 100_000)).toBe(true);
+
+    // Adding manager 1's later amendment must neither grant a second vote for CIK 1
+    // nor retroactively alter the earlier May 15 originals.
+    const withLaterAmendment = dataset(
+      [
+        { ...filing("M1-ORIG", "2024-05-15"), cik: "0000000001", periodOfReport: "2024-03-31" },
+        { ...filing("M2-ORIG", "2024-05-15"), cik: "0000000002", periodOfReport: "2024-03-31" },
+        {
+          ...filing("M1-AMEND", "2024-06-15"),
+          cik: "0000000001",
+          periodOfReport: "2024-03-31",
+          submissionType: "13F-HR/A",
+          isAmendment: true,
+        },
+      ],
+      [...thousandsBook("M1-ORIG"), ...thousandsBook("M2-ORIG"), ...thousandsBook("M1-AMEND")],
+    );
+    normalizeThirteenFValuesToDollars(withLaterAmendment);
+    const originalHoldings = withLaterAmendment.holdings.filter(
+      (h) => h.accession === "M1-ORIG" || h.accession === "M2-ORIG",
+    );
+    expect(originalHoldings.every((h) => h.value === 100_000)).toBe(true);
+
+    // Even a third independent manager filing later (2024-06-15) must not retroactively
+    // influence filings with an earlier availableAt (2024-05-15).
+    const withFuturePeer = dataset(
+      [
+        { ...filing("M1-ORIG", "2024-05-15"), cik: "0000000001", periodOfReport: "2024-03-31" },
+        { ...filing("M2-ORIG", "2024-05-15"), cik: "0000000002", periodOfReport: "2024-03-31" },
+        { ...filing("M3-LATE", "2024-06-15"), cik: "0000000003", periodOfReport: "2024-03-31" },
+      ],
+      [...thousandsBook("M1-ORIG"), ...thousandsBook("M2-ORIG"), ...thousandsBook("M3-LATE")],
+    );
+    normalizeThirteenFValuesToDollars(withFuturePeer);
+    const mayHoldings = withFuturePeer.holdings.filter(
+      (h) => h.accession === "M1-ORIG" || h.accession === "M2-ORIG",
+    );
+    expect(mayHoldings.every((h) => h.value === 100_000)).toBe(true);
+  });
+
+  it("still catches a genuine post-2023 thousands misreport even with one BRK.A-like outlier", () => {
+    const holdings = Array.from({ length: 19 }, (_, idx) =>
+      shares("LATE20", 40 + idx * 3, 1_000), // $40-$94/share reported in thousands -> 0.04-0.094
+    );
+    holdings.push(shares("LATE20", 600, 1)); // BRK.A at $600,000/share in thousands -> 600
+    const rows = dataset([filing("LATE20", "2024-05-15")], holdings);
+
+    const report = normalizeThirteenFValuesToDollars(rows);
+
+    expect(rows.holdings[0]!.value).toBe(40_000);
+    expect(rows.holdings[19]!.value).toBe(600_000);
+    expect(report.scaled).toBe(20);
+    expect(report.overrodeDate).toBe(1);
   });
 });

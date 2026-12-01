@@ -131,6 +131,262 @@ describe("downloadSecOwnershipDataset", () => {
     const rogue = { ...snapshotFor(Buffer.from("x")), tables: { arbitrary_table: { rows: 0, years: [], manifests: [] } } };
     expect(() => parseSecOwnershipDatasetSnapshot(rogue)).toThrow(/unknown table/);
   });
+
+  it("retries transient 429, 5xx, and network errors and succeeds", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "sec-dataset-retry-"));
+    const body = Buffer.from("parquet-bytes");
+    const snapshot = snapshotFor(body);
+    let snapshotAttempts = 0;
+    let fileAttempts = 0;
+
+    const result = await downloadSecOwnershipDataset({
+      destination,
+      retries: 3,
+      retryDelayMs: 1,
+      fetcher: async (url) => {
+        if (url.endsWith("snapshot.json")) {
+          snapshotAttempts += 1;
+          if (snapshotAttempts === 1) {
+            return {
+              ok: false,
+              status: 503,
+              statusText: "Service Unavailable",
+              text: async () => "busy",
+              arrayBuffer: async () => new ArrayBuffer(0),
+            };
+          }
+          const payload = Buffer.from(JSON.stringify(snapshot));
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            text: async () => payload.toString("utf8"),
+            arrayBuffer: async () =>
+              payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength) as ArrayBuffer,
+          };
+        }
+
+        fileAttempts += 1;
+        if (fileAttempts === 1) throw new Error("ECONNRESET");
+        if (fileAttempts === 2) {
+          return {
+            ok: false,
+            status: 429,
+            statusText: "Too Many Requests",
+            text: async () => "rate limited",
+            arrayBuffer: async () => new ArrayBuffer(0),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          text: async () => body.toString("utf8"),
+          arrayBuffer: async () =>
+            body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength) as ArrayBuffer,
+        };
+      },
+    });
+
+    expect(snapshotAttempts).toBe(2);
+    expect(fileAttempts).toBe(3);
+    expect(result.downloadedFiles).toBe(1);
+    expect(await readFile(join(destination, "data/insider_transactions/2024.parquet"))).toEqual(body);
+  });
+
+  it("does not retry 404 responses on snapshot or parquet files", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "sec-dataset-404-"));
+    let snapshotCalls = 0;
+    await expect(
+      downloadSecOwnershipDataset({
+        destination,
+        retries: 3,
+        retryDelayMs: 1,
+        fetcher: async () => {
+          snapshotCalls += 1;
+          return {
+            ok: false,
+            status: 404,
+            statusText: "Not Found",
+            text: async () => "",
+            arrayBuffer: async () => new ArrayBuffer(0),
+          };
+        },
+      }),
+    ).rejects.toThrow(/HTTP 404/);
+    expect(snapshotCalls).toBe(1);
+
+    const body = Buffer.from("parquet-bytes");
+    const snapshot = snapshotFor(body);
+    let fileCalls = 0;
+    await expect(
+      downloadSecOwnershipDataset({
+        destination,
+        retries: 3,
+        retryDelayMs: 1,
+        fetcher: async (url) => {
+          if (url.endsWith("snapshot.json")) {
+            const payload = Buffer.from(JSON.stringify(snapshot));
+            return {
+              ok: true,
+              status: 200,
+              statusText: "OK",
+              text: async () => payload.toString("utf8"),
+              arrayBuffer: async () =>
+                payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength) as ArrayBuffer,
+            };
+          }
+          fileCalls += 1;
+          return {
+            ok: false,
+            status: 404,
+            statusText: "Not Found",
+            text: async () => "",
+            arrayBuffer: async () => new ArrayBuffer(0),
+          };
+        },
+      }),
+    ).rejects.toThrow(/HTTP 404/);
+    expect(fileCalls).toBe(1);
+  });
+
+  it("times out and aborts hanging requests", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "sec-dataset-timeout-"));
+    const signals: AbortSignal[] = [];
+    await expect(
+      downloadSecOwnershipDataset({
+        destination,
+        timeoutMs: 20,
+        retries: 1,
+        retryDelayMs: 1,
+        fetcher: async (_url, init) => {
+          if (init?.signal) signals.push(init.signal);
+          return new Promise(() => undefined);
+        },
+      }),
+    ).rejects.toThrow(/timed out/);
+    expect(signals).toHaveLength(2);
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+  });
+
+  it("allows a slow, steadily progressing streamed body exceeding timeoutMs to finish", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "sec-dataset-slow-stream-"));
+    const chunks = [
+      Buffer.from("chunk-1-"),
+      Buffer.from("chunk-2-"),
+      Buffer.from("chunk-3-"),
+      Buffer.from("chunk-4-"),
+      Buffer.from("chunk-5"),
+    ];
+    const fullBody = Buffer.concat(chunks);
+    const snapshot = snapshotFor(fullBody);
+    const snapshotPayload = Buffer.from(JSON.stringify(snapshot));
+
+    const result = await downloadSecOwnershipDataset({
+      destination,
+      timeoutMs: 40,
+      retries: 0,
+      retryDelayMs: 1,
+      fetcher: async (url) => {
+        if (url.endsWith("snapshot.json")) {
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            text: async () => snapshotPayload.toString("utf8"),
+            arrayBuffer: async () =>
+              snapshotPayload.buffer.slice(
+                snapshotPayload.byteOffset,
+                snapshotPayload.byteOffset + snapshotPayload.byteLength,
+              ) as ArrayBuffer,
+          };
+        }
+        // Emits 5 chunks 15ms apart (~75ms total > 40ms timeoutMs).
+        let index = 0;
+        const body = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            if (index >= chunks.length) {
+              controller.close();
+              return;
+            }
+            await new Promise((resolveDelay) => setTimeout(resolveDelay, 15));
+            controller.enqueue(new Uint8Array(chunks[index]!));
+            index += 1;
+          },
+        });
+        return {
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          body,
+          text: async () => {
+            throw new Error("should stream via body.getReader()");
+          },
+          arrayBuffer: async () => {
+            throw new Error("should stream via body.getReader()");
+          },
+        };
+      },
+    });
+
+    expect(result.downloadedFiles).toBe(1);
+    expect(await readFile(join(destination, "data/insider_transactions/2024.parquet"))).toEqual(fullBody);
+  });
+
+  it("times out and aborts a stream that stalls mid-download", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "sec-dataset-stalled-stream-"));
+    const fullBody = Buffer.from("never-finishes");
+    const snapshot = snapshotFor(fullBody);
+    const snapshotPayload = Buffer.from(JSON.stringify(snapshot));
+    const fileSignals: AbortSignal[] = [];
+
+    await expect(
+      downloadSecOwnershipDataset({
+        destination,
+        timeoutMs: 30,
+        retries: 1,
+        retryDelayMs: 1,
+        fetcher: async (url, init) => {
+          if (url.endsWith("snapshot.json")) {
+            return {
+              ok: true,
+              status: 200,
+              statusText: "OK",
+              text: async () => snapshotPayload.toString("utf8"),
+              arrayBuffer: async () =>
+                snapshotPayload.buffer.slice(
+                  snapshotPayload.byteOffset,
+                  snapshotPayload.byteOffset + snapshotPayload.byteLength,
+                ) as ArrayBuffer,
+            };
+          }
+          if (init?.signal) fileSignals.push(init.signal);
+          let sentFirst = false;
+          const body = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (!sentFirst) {
+                sentFirst = true;
+                controller.enqueue(new Uint8Array(Buffer.from("partial")));
+                return;
+              }
+              return new Promise(() => undefined);
+            },
+          });
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            body,
+            text: async () => "",
+            arrayBuffer: async () => new ArrayBuffer(0),
+          };
+        },
+      }),
+    ).rejects.toThrow(/stalled/);
+
+    expect(fileSignals).toHaveLength(2);
+    expect(fileSignals.every((signal) => signal.aborted)).toBe(true);
+  });
 });
 
 describe("materializeSecOwnershipSqlite", () => {
