@@ -48,33 +48,6 @@ export interface MaterializedSecOwnershipSqlite {
   bytes: number;
 }
 
-/**
- * The columns each table is created with. Anything else in the Parquet files is
- * still inserted: a key first seen in a later file is added with
- * `ALTER TABLE ADD COLUMN`. These are declared so an empty year still produces
- * a table a query can run against.
- */
-const DECLARED_COLUMNS: Record<SecOwnershipTable, readonly string[]> = {
-  insider_filings: [
-    "accession", "formType", "filingDate", "availableAt", "periodOfReport",
-    "issuerCik", "issuerName", "issuerTicker", "resolvedTicker", "ownerCik", "ownerName",
-    "isDirector", "isOfficer", "isTenPercentOwner", "officerTitle", "isCeo", "ceoTitleRule",
-  ],
-  insider_transactions: [
-    "accession", "rowKind", "rowSk", "formType", "issuerCik", "issuerTicker", "resolvedTicker",
-    "availableAt", "securityTitle", "transactionDate", "transactionCode",
-    "shares", "pricePerShare", "acquiredDisposed", "sharesOwnedFollowing",
-  ],
-  institutional_filings: [
-    "accession", "filingDate", "availableAt", "submissionType", "cik",
-    "managerName", "periodOfReport", "isAmendment",
-  ],
-  institutional_holdings: [
-    "accession", "infoTableSk", "availableAt", "issuerName", "titleOfClass",
-    "cusip", "figi", "value", "sharesAmount", "sharesType", "putCall",
-  ],
-};
-
 enum SqliteColumnType {
   Integer = "INTEGER",
   Real = "REAL",
@@ -87,6 +60,20 @@ const LAKE_COLUMN_TYPES: Record<SecOwnershipTable, Readonly<Record<string, strin
   insider_transactions: INSIDER_TRANSACTIONS_COLUMNS,
   institutional_filings: THIRTEEN_F_FILINGS_COLUMNS,
   institutional_holdings: THIRTEEN_F_HOLDINGS_COLUMNS,
+};
+
+/**
+ * The columns each table is created with, derived directly from the lake's
+ * Parquet column maps so even zero-row materialized tables preserve full
+ * Parquet schema parity (including `resolvedTicker`, `valueUnitSource`,
+ * `totalValue`, etc.). Any extra column first seen in a later Parquet file is
+ * still added with `ALTER TABLE ADD COLUMN`.
+ */
+const DECLARED_COLUMNS: Record<SecOwnershipTable, readonly string[]> = {
+  insider_filings: Object.keys(LAKE_COLUMN_TYPES.insider_filings),
+  insider_transactions: Object.keys(LAKE_COLUMN_TYPES.insider_transactions),
+  institutional_filings: Object.keys(LAKE_COLUMN_TYPES.institutional_filings),
+  institutional_holdings: Object.keys(LAKE_COLUMN_TYPES.institutional_holdings),
 };
 
 const SQLITE_TYPE_OF_LAKE_TYPE: Readonly<Record<string, SqliteColumnType>> = {

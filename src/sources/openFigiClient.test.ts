@@ -150,6 +150,45 @@ describe("OpenFigiClient", () => {
     expect(attempts).toBe(2);
   });
 
+  it("holds concurrent queued requests across a 429 cooldown without clobbering nextRequestAt", async () => {
+    const intervalMs = 25;
+    const backoffMs = 120;
+    const callTimestamps: number[] = [];
+    let rateLimitedAt = 0;
+    let calls = 0;
+
+    const client = new OpenFigiClient({
+      minRequestIntervalMs: intervalMs,
+      rateLimitBackoffMs: backoffMs,
+      fetcher: async () => {
+        calls += 1;
+        const now = Date.now();
+        callTimestamps.push(now);
+        if (calls === 1) {
+          // Return 429 while the second concurrent request is already sleeping in pace().
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          rateLimitedAt = Date.now();
+          return okJsonResponse({}, 429);
+        }
+        return okJsonResponse([{ warning: "No identifier found." }]);
+      },
+    });
+
+    const [first, second] = await Promise.all([
+      client.mapBatch(["111111101"]),
+      client.mapBatch(["222222102"]),
+    ]);
+
+    expect(first[0]!.outcome).toBe("not_found");
+    expect(second[0]!.outcome).toBe("not_found");
+    expect(client.observedRateLimitHits).toBe(1);
+    expect(callTimestamps).toHaveLength(3);
+    expect(rateLimitedAt).toBeGreaterThan(0);
+    // Neither the queued sibling nor the retry may fire during the 429 cooldown.
+    expect(callTimestamps[1]! - rateLimitedAt).toBeGreaterThanOrEqual(backoffMs - 15);
+    expect(callTimestamps[2]! - callTimestamps[1]!).toBeGreaterThanOrEqual(intervalMs - 10);
+  });
+
   it("attaches an AbortSignal timeout in the default fetcher", async () => {
     const originalFetch = globalThis.fetch;
     const seenSignals: Array<AbortSignal | null | undefined> = [];

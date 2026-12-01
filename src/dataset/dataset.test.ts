@@ -844,6 +844,67 @@ describe("a filtered download and the database built from it", () => {
     expect(entries).toEqual(["out.db"]);
   });
 
+  it("preserves full Parquet schema parity on empty materialized tables", async () => {
+    const datasetDirectory = await mkdtemp(join(tmpdir(), "sec-sqlite-empty-schema-"));
+    const emptyFile = (table: string) => ({
+      rows: 0,
+      years: [2026],
+      manifests: [
+        {
+          year: 2026,
+          files: [{ publicPath: `data/${table}/2026.parquet`, size: 0, sha256: "e".repeat(64) }],
+        },
+      ],
+    });
+    const fullEmptySnapshot = {
+      schemaVersion: 1,
+      dataset: "austin-starks/sec-ownership-disclosures",
+      generatedAt: "2026-12-01T00:00:00.000Z",
+      totals: {
+        insider_filings: 0,
+        insider_transactions: 0,
+        institutional_filings: 0,
+        institutional_holdings: 0,
+      },
+      tables: {
+        insider_filings: emptyFile("insider_filings"),
+        insider_transactions: emptyFile("insider_transactions"),
+        institutional_filings: emptyFile("institutional_filings"),
+        institutional_holdings: emptyFile("institutional_holdings"),
+      },
+    } as never;
+
+    const built = await materializeSecOwnershipSqlite({
+      datasetDirectory,
+      databasePath: join(datasetDirectory, "out.db"),
+      snapshot: fullEmptySnapshot,
+      readParquetFile: async () => [],
+    });
+
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(built.database);
+    try {
+      expect(
+        db.prepare("SELECT accession, resolvedTicker, totalValue, rawArchiveKey FROM insider_transactions").all(),
+      ).toEqual([]);
+      expect(
+        db
+          .prepare("SELECT accession, resolvedTicker, valueUnitSource, rawArchiveKey FROM institutional_holdings")
+          .all(),
+      ).toEqual([]);
+      expect(
+        db.prepare("SELECT accession, resolvedTicker, isCeo, ceoTitleRule, aff10b5One FROM insider_filings").all(),
+      ).toEqual([]);
+      expect(
+        db
+          .prepare("SELECT accession, availabilitySource, amendmentNo, rawArchiveKey FROM institutional_filings")
+          .all(),
+      ).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
   it("removes stale target -wal/-shm sidecars and checkpoints the built DB cleanly", async () => {
     const datasetDirectory = await mkdtemp(join(tmpdir(), "sec-sqlite-wal-"));
     const databasePath = join(datasetDirectory, "out.db");

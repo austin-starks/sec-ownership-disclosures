@@ -180,9 +180,12 @@ export class OpenFigiClient {
 
   private pace(): Promise<void> {
     const slot = this.paceQueue.then(async () => {
-      const wait = this.nextRequestAt - Date.now();
-      if (wait > 0) await sleep(wait);
-      this.nextRequestAt = Date.now() + this.minRequestIntervalMs;
+      let wait = this.nextRequestAt - Date.now();
+      while (wait > 0) {
+        await sleep(wait);
+        wait = this.nextRequestAt - Date.now();
+      }
+      this.nextRequestAt = Math.max(this.nextRequestAt, Date.now() + this.minRequestIntervalMs);
     });
     this.paceQueue = slot.catch(() => undefined);
     return slot;
