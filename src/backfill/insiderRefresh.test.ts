@@ -88,7 +88,7 @@ describe("insiderRefresh", () => {
 
     expect(refreshed.unpublishedDays).toEqual(["2026-09-12"]);
     expect(refreshed.listed).toBe(3);
-    expect(refreshed.processed).toEqual(["0000000001-26-000001", "0000000003-26-000003"]);
+    expect(refreshed.processed).toEqual(["0000000001-26-000001"]);
     expect(refreshed.deferred).toBe(0);
     expect(refreshed.failures).toEqual(["0000000003-26-000003: Request failed with status code 503"]);
     expect(archived).toEqual(["0000000001-26-000001"]);
@@ -116,5 +116,27 @@ describe("insiderRefresh", () => {
     expect(refreshed.failures).toEqual(["index 2026-09-10: EDGAR daily index has no header separator"]);
     expect(refreshed.processed).toEqual(["0000000001-26-000001"]);
     expect(refreshed.deferred).toBe(2);
+  });
+
+  it("does not mark an accession as processed when XML parsing fails", async () => {
+    const refreshed = await refreshInsiderFilings(
+      {
+        fetchDailyIndex: async () => INDEX,
+        fetchSubmission: async (entry) => ({
+          text: entry.accession === "0000000001-26-000001" ? SUBMISSION : "corrupted non-xml submission",
+          url: `https://www.sec.gov/Archives/${entry.fileName}`,
+        }),
+        archiveSubmission: async (entry) => `sec/filings/${entry.accession}.txt`,
+      },
+      {
+        dates: ["2026-09-11"],
+        knownAccessions: new Set(["0000000002-26-000002"]),
+        maxSubmissions: 10,
+      }
+    );
+
+    expect(refreshed.processed).toEqual(["0000000001-26-000001"]);
+    expect(refreshed.failures).toHaveLength(1);
+    expect(refreshed.failures[0]).toContain("0000000003-26-000003");
   });
 });

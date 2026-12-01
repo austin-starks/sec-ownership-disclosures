@@ -4,3 +4,7 @@ dist/
 .DS_Store
 .tmp/
 sec-lake/
+.env
+.env.*
+coverage/
+sec-ownership-data/

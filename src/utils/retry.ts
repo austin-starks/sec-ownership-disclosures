@@ -36,6 +36,8 @@ export interface RetryOptions {
   maxJitterMs?: number;
   /** Rethrow terminal failures without wrapping or retrying them. */
   isNonRetryable?: (error: unknown) => boolean;
+  /** Optional logger for retry attempts; defaults to stderr so stdout stays clean. */
+  onRetry?: (info: { attempt: number; delayMs: number; error: Error }) => void;
 }
 
 export async function retryWithExponentialBackoff<T>(
@@ -47,6 +49,7 @@ export async function retryWithExponentialBackoff<T>(
     baseDelayMs = 1000,
     maxJitterMs = 500,
     isNonRetryable,
+    onRetry,
   } = options;
 
   let retries = 0;
@@ -58,7 +61,6 @@ export async function retryWithExponentialBackoff<T>(
       if (isNonRetryable?.(error)) throw error;
       const normalized =
         error instanceof Error ? error : new Error(String(error));
-      console.error(normalized.message);
       errors.push(normalized);
       retries++;
       if (retries >= maxRetries) {
@@ -70,7 +72,11 @@ export async function retryWithExponentialBackoff<T>(
 
       const jitter = Math.floor(Math.random() * maxJitterMs);
       const delayMs = baseDelayMs * Math.pow(2, retries - 1) + jitter;
-      console.log(`Request failed. Retrying in ${delayMs}ms...`);
+      if (onRetry) {
+        onRetry({ attempt: retries, delayMs, error: normalized });
+      } else {
+        console.error(`${normalized.message}. Retrying in ${delayMs}ms...`);
+      }
       await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
     }
   }

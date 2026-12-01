@@ -1,7 +1,7 @@
 {
   "name": "sec-ownership-disclosures",
-  "version": "0.5.1",
-  "description": "Build a queryable lake of SEC ownership disclosures: insider Form 3/4/5 transactions and institutional 13F/13D/13G holdings, from official EDGAR sources.",
+  "version": "0.5.2",
+  "description": "Build a queryable lake of SEC ownership disclosures: insider Form 3/4/5 transactions and institutional 13F holdings, from official EDGAR sources.",
   "keywords": [
     "sec",
     "edgar",
@@ -52,7 +52,7 @@
   ],
   "sideEffects": false,
   "engines": {
-    "node": ">=22.5"
+    "node": ">=22.12.0"
   },
   "publishConfig": {
     "access": "public"

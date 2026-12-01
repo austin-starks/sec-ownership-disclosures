@@ -72,13 +72,13 @@ export async function refreshInsiderFilings(
   const rows: Form345DatasetRows = { filings: [], transactions: [] };
   const processed: string[] = [];
   for (const entry of selected) {
-    processed.push(entry.accession);
     try {
       const { text, url } = await deps.fetchSubmission(entry);
       const archiveKey = await deps.archiveSubmission(entry, text, url);
       const parsed = parseEdgarOwnershipSubmission(text, archiveKey);
       rows.filings.push(...parsed.filings);
       rows.transactions.push(...parsed.transactions);
+      processed.push(entry.accession);
     } catch (error) {
       failures.push(`${entry.accession}: ${describeError(error)}`);
     }

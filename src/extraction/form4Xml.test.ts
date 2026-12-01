@@ -269,4 +269,14 @@ describe("form4Xml", () => {
       "EDGAR submission 0000000000-26-000002 has no ownershipDocument"
     );
   });
+
+  it("searches for </ownershipDocument> after <ownershipDocument> when a stray closing tag precedes it", () => {
+    const withPrecedingCloseTag = ANTERIX_4A.replace(
+      "<XML>",
+      "<!-- stray </ownershipDocument> before the real XML -->\n<XML>",
+    );
+    const parsed = parseEdgarOwnershipSubmission(withPrecedingCloseTag, "raw");
+    expect(parsed.filings).toHaveLength(1);
+    expect(parsed.transactions).toHaveLength(3);
+  });
 });

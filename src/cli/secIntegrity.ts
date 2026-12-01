@@ -25,6 +25,65 @@ function argValue(argv: string[], flag: string): string | null {
   return index >= 0 && index + 1 < argv.length ? (argv[index + 1] as string) : null;
 }
 
+function envValue(env: NodeJS.ProcessEnv, name: string): string | null {
+  const value = env[name]?.trim();
+  return value ? value : null;
+}
+
+export interface IntegrityCliOptions {
+  dataset: "form345" | "form13f";
+  store: "tigris" | "fs";
+  roundId: string;
+  run: boolean;
+  maxWindows: number | null;
+  fsRoot: string;
+  tigrisBucket: string;
+  tigrisEndpoint: string;
+  tigrisPrefix: string;
+}
+
+export function parseIntegrityOptions(
+  argv: string[],
+  env: NodeJS.ProcessEnv = process.env,
+): IntegrityCliOptions {
+  const dataset = argValue(argv, "--dataset");
+  if (dataset !== "form345" && dataset !== "form13f") throw new Error("--dataset must be form345 or form13f");
+  const store = argValue(argv, "--store") ?? "tigris";
+  if (store !== "tigris" && store !== "fs") throw new Error("--store must be tigris or fs");
+  const roundId = argValue(argv, "--round") ?? "";
+  if (!roundId) throw new Error("--round is required (receipts to cross-check)");
+  const maxWindowsRaw = argValue(argv, "--max-windows");
+  const maxWindows = maxWindowsRaw !== null ? Number(maxWindowsRaw) : null;
+  const tigrisBucket =
+    argValue(argv, "--tigris-bucket")?.trim() ||
+    envValue(env, "TIGRIS_BUCKET") ||
+    envValue(env, "S3_BUCKET") ||
+    "";
+  if (store === "tigris" && !tigrisBucket) {
+    throw new Error(
+      "--store tigris requires a bucket; pass --tigris-bucket <bucket> or set TIGRIS_BUCKET (or use --store fs)"
+    );
+  }
+  return {
+    dataset,
+    store,
+    roundId,
+    run: argv.includes("--run"),
+    maxWindows,
+    fsRoot: argValue(argv, "--fs-root") ?? "/tmp/sec-backfill",
+    tigrisBucket,
+    tigrisEndpoint:
+      argValue(argv, "--tigris-endpoint")?.trim() ||
+      envValue(env, "TIGRIS_ENDPOINT") ||
+      envValue(env, "S3_ENDPOINT") ||
+      "https://fly.storage.tigris.dev",
+    tigrisPrefix:
+      argValue(argv, "--tigris-prefix")?.trim() ||
+      envValue(env, "TIGRIS_PREFIX") ||
+      "sec-ownership",
+  };
+}
+
 /**
  * The label is the path segment between the raw prefix and the content hash —
  * opaque to this runner, so a new naming era can never silently drop windows
@@ -42,22 +101,16 @@ function labelFromKey(key: string, rawPrefix: string): string | null {
 }
 
 async function main(): Promise<void> {
-  const argv = process.argv.slice(2);
-  const dataset = argValue(argv, "--dataset");
-  if (dataset !== "form345" && dataset !== "form13f") throw new Error("--dataset must be form345 or form13f");
-  const storeName = argValue(argv, "--store") ?? "tigris";
-  const roundId = argValue(argv, "--round") ?? "";
-  if (!roundId) throw new Error("--round is required (receipts to cross-check)");
-  const run = argv.includes("--run");
-  const maxWindows = argValue(argv, "--max-windows") ? Number(argValue(argv, "--max-windows") as string) : null;
+  const options = parseIntegrityOptions(process.argv.slice(2));
+  const { dataset, roundId, run, maxWindows } = options;
   const store: DataStore =
-    storeName === "fs"
-      ? new FileDataStore(argValue(argv, "--fs-root") ?? "/tmp/sec-backfill")
+    options.store === "fs"
+      ? new FileDataStore(options.fsRoot)
       : new S3DataStore({
-          bucket: argValue(argv, "--tigris-bucket") ?? "nexustrade-parquet",
-          endpoint: argValue(argv, "--tigris-endpoint") ?? "https://fly.storage.tigris.dev",
+          bucket: options.tigrisBucket,
+          endpoint: options.tigrisEndpoint,
           region: "auto",
-          keyPrefix: argValue(argv, "--tigris-prefix") ?? "sec-ownership",
+          keyPrefix: options.tigrisPrefix,
         });
 
   const rawPrefix = dataset === "form345" ? "raw/sec345/datasets" : "raw/sec13f/datasets";
@@ -197,7 +250,9 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : error);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : error);
+    process.exit(1);
+  });
+}

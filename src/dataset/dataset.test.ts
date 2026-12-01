@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, writeFile, mkdir } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 import {
   downloadSecOwnershipDataset,
@@ -387,6 +387,75 @@ describe("downloadSecOwnershipDataset", () => {
     expect(fileSignals).toHaveLength(2);
     expect(fileSignals.every((signal) => signal.aborted)).toBe(true);
   });
+
+  it("refuses a streamed download whose length exceeds the snapshot's declared size without retrying", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "sec-dataset-size-"));
+    const expected = Buffer.from("short");
+    const snapshot = snapshotFor(expected);
+    const snapshotPayload = Buffer.from(JSON.stringify(snapshot));
+    let fileAttempts = 0;
+
+    await expect(
+      downloadSecOwnershipDataset({
+        destination,
+        retries: 3,
+        retryDelayMs: 1,
+        fetcher: async (url) => {
+          if (url.endsWith("snapshot.json")) {
+            return {
+              ok: true,
+              status: 200,
+              statusText: "OK",
+              text: async () => snapshotPayload.toString("utf8"),
+              arrayBuffer: async () =>
+                snapshotPayload.buffer.slice(
+                  snapshotPayload.byteOffset,
+                  snapshotPayload.byteOffset + snapshotPayload.byteLength,
+                ) as ArrayBuffer,
+            };
+          }
+          fileAttempts += 1;
+          const oversized = Buffer.from("much-longer-than-declared");
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array(oversized));
+              controller.close();
+            },
+          });
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            body,
+            text: async () => "",
+            arrayBuffer: async () => new ArrayBuffer(0),
+          };
+        },
+      }),
+    ).rejects.toThrow(/does not match the snapshot/);
+
+    expect(fileAttempts).toBe(1);
+    const dirEntries = await readdir(join(destination, "data/insider_transactions"));
+    expect(dirEntries).toEqual([]);
+  });
+
+  it("writes snapshot.json atomically and leaves no .partial temp files behind", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "sec-dataset-atomic-"));
+    const body = Buffer.from("parquet-bytes");
+    const snapshot = snapshotFor(body);
+
+    await downloadSecOwnershipDataset({
+      destination,
+      fetcher: fetcherFor(snapshot, body),
+    });
+
+    const rootEntries = await readdir(destination);
+    expect(rootEntries.some((entry) => entry.includes(".partial"))).toBe(false);
+    expect(JSON.parse(await readFile(join(destination, "snapshot.json"), "utf8"))).toEqual(snapshot);
+
+    const dataEntries = await readdir(join(destination, "data/insider_transactions"));
+    expect(dataEntries).toEqual(["2024.parquet"]);
+  });
 });
 
 describe("materializeSecOwnershipSqlite", () => {
@@ -700,5 +769,156 @@ describe("a filtered download and the database built from it", () => {
         selection: { table: "insider_transactions", year: 2024 },
       }),
     ).rejects.toThrow();
+
+    // Failed builds must clean up their unique temp file rather than leaving .building-* clutter.
+    const entries = await readdir(datasetDirectory);
+    expect(entries.filter((entry) => entry.includes(".building"))).toEqual([]);
+  });
+
+  it("rejects Parquet paths that escape datasetDirectory, including sibling-prefix paths", async () => {
+    const datasetDirectory = await mkdtemp(join(tmpdir(), "sec-sqlite-root-"));
+    const siblingName = `${basename(datasetDirectory)}-evil`;
+    const escapingSnapshot = {
+      ...snapshotFor(Buffer.from("x")),
+      tables: {
+        insider_transactions: {
+          rows: 1,
+          years: [2024],
+          manifests: [
+            {
+              year: 2024,
+              files: [
+                {
+                  publicPath: `../${siblingName}/2024.parquet`,
+                  size: 1,
+                  sha256: "a".repeat(64),
+                },
+              ],
+            },
+          ],
+        },
+      },
+    } as never;
+
+    let readCalled = false;
+    await expect(
+      materializeSecOwnershipSqlite({
+        datasetDirectory,
+        databasePath: join(datasetDirectory, "out.db"),
+        snapshot: escapingSnapshot,
+        readParquetFile: async () => {
+          readCalled = true;
+          return [];
+        },
+      }),
+    ).rejects.toThrow(/resolves outside/);
+
+    expect(readCalled).toBe(false);
+    expect((await readdir(datasetDirectory)).filter((entry) => entry.includes(".building"))).toEqual([]);
+  });
+
+  it("creates empty tables with declared columns when all selected Parquet files have zero rows", async () => {
+    const datasetDirectory = await mkdtemp(join(tmpdir(), "sec-sqlite-empty-"));
+    const built = await materializeSecOwnershipSqlite({
+      datasetDirectory,
+      databasePath: join(datasetDirectory, "out.db"),
+      snapshot: snapshotFor(Buffer.from("empty")) as never,
+      readParquetFile: async () => [],
+    });
+
+    expect(built.tables).toEqual([{ table: "insider_transactions", rows: 0 }]);
+
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(built.database);
+    try {
+      const rows = db.prepare("SELECT accession, shares FROM insider_transactions").all();
+      expect(rows).toEqual([]);
+      const mode = db.prepare("PRAGMA journal_mode").get() as { journal_mode?: string };
+      expect(mode.journal_mode?.toLowerCase()).toBe("delete");
+    } finally {
+      db.close();
+    }
+
+    // Checkpointed and switched to DELETE mode: no -wal, -shm, or .building-* files left behind.
+    const entries = await readdir(datasetDirectory);
+    expect(entries).toEqual(["out.db"]);
+  });
+
+  it("preserves full Parquet schema parity on empty materialized tables", async () => {
+    const datasetDirectory = await mkdtemp(join(tmpdir(), "sec-sqlite-empty-schema-"));
+    const emptyFile = (table: string) => ({
+      rows: 0,
+      years: [2026],
+      manifests: [
+        {
+          year: 2026,
+          files: [{ publicPath: `data/${table}/2026.parquet`, size: 0, sha256: "e".repeat(64) }],
+        },
+      ],
+    });
+    const fullEmptySnapshot = {
+      schemaVersion: 1,
+      dataset: "austin-starks/sec-ownership-disclosures",
+      generatedAt: "2026-12-01T00:00:00.000Z",
+      totals: {
+        insider_filings: 0,
+        insider_transactions: 0,
+        institutional_filings: 0,
+        institutional_holdings: 0,
+      },
+      tables: {
+        insider_filings: emptyFile("insider_filings"),
+        insider_transactions: emptyFile("insider_transactions"),
+        institutional_filings: emptyFile("institutional_filings"),
+        institutional_holdings: emptyFile("institutional_holdings"),
+      },
+    } as never;
+
+    const built = await materializeSecOwnershipSqlite({
+      datasetDirectory,
+      databasePath: join(datasetDirectory, "out.db"),
+      snapshot: fullEmptySnapshot,
+      readParquetFile: async () => [],
+    });
+
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(built.database);
+    try {
+      expect(
+        db.prepare("SELECT accession, resolvedTicker, totalValue, rawArchiveKey FROM insider_transactions").all(),
+      ).toEqual([]);
+      expect(
+        db
+          .prepare("SELECT accession, resolvedTicker, valueUnitSource, rawArchiveKey FROM institutional_holdings")
+          .all(),
+      ).toEqual([]);
+      expect(
+        db.prepare("SELECT accession, resolvedTicker, isCeo, ceoTitleRule, aff10b5One FROM insider_filings").all(),
+      ).toEqual([]);
+      expect(
+        db
+          .prepare("SELECT accession, availabilitySource, amendmentNo, rawArchiveKey FROM institutional_filings")
+          .all(),
+      ).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("removes stale target -wal/-shm sidecars and checkpoints the built DB cleanly", async () => {
+    const datasetDirectory = await mkdtemp(join(tmpdir(), "sec-sqlite-wal-"));
+    const databasePath = join(datasetDirectory, "out.db");
+    await writeFile(`${databasePath}-wal`, "stale-wal");
+    await writeFile(`${databasePath}-shm`, "stale-shm");
+
+    await materializeSecOwnershipSqlite({
+      datasetDirectory,
+      databasePath,
+      snapshot: snapshotFor(Buffer.from("stub")) as never,
+      readParquetFile: async () => TRANSACTIONS,
+    });
+
+    const entries = await readdir(datasetDirectory);
+    expect(entries).toEqual(["out.db"]);
   });
 });

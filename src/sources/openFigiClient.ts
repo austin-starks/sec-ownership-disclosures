@@ -61,14 +61,18 @@ export const OPENFIGI_MAX_JOBS_PER_REQUEST_WITH_KEY = 100;
 const DEFAULT_REQUEST_INTERVAL_MS = 2_400;
 /** 250/min. */
 const DEFAULT_REQUEST_INTERVAL_MS_WITH_KEY = 240;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const MAX_RETRIES = 4;
 const RATE_LIMIT_BACKOFF_MS = 60_000;
+const DEFAULT_RETRY_DELAY_MS = 2_000;
 
-export type FigiMappingOutcome = "mapped" | "not_found";
+export type FigiMappingOutcome = "mapped" | "not_found" | "error";
 
 export interface FigiMapping {
   cusip: string;
   outcome: FigiMappingOutcome;
+  /** Item-level error reported by OpenFIGI when `outcome === "error"`. */
+  error?: string;
   /**
    * The stable anchor: one share class across every venue a security trades on.
    * Joins to `lake.security_segments.share_class_figi`.
@@ -116,9 +120,18 @@ interface FigiResponse {
 export interface OpenFigiClientOptions {
   /** Milliseconds between requests. Raise the rate only deliberately. */
   minRequestIntervalMs?: number;
+  /** Per-request timeout in milliseconds for the default fetch implementation. */
+  requestTimeoutMs?: number;
+  /** Backoff delay in milliseconds after an HTTP 429 response. */
+  rateLimitBackoffMs?: number;
+  /** Base retry delay in milliseconds for 5xx / transport failures. */
+  retryDelayMs?: number;
   apiKey?: string | undefined;
   /** Overridable so the suite never needs the network. */
-  fetcher?: (url: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<FigiResponse>;
+  fetcher?: (
+    url: string,
+    init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal },
+  ) => Promise<FigiResponse>;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -129,8 +142,12 @@ export class OpenFigiClient {
   private readonly fetcher: NonNullable<OpenFigiClientOptions["fetcher"]>;
   private readonly headers: Record<string, string>;
   private readonly minRequestIntervalMs: number;
+  private readonly requestTimeoutMs: number;
+  private readonly rateLimitBackoffMs: number;
+  private readonly retryDelayMs: number;
   private readonly maxJobsPerRequest: number;
   private nextRequestAt = 0;
+  private paceQueue: Promise<void> = Promise.resolve();
   private rateLimitHits = 0;
 
   constructor(options: OpenFigiClientOptions = {}) {
@@ -138,6 +155,9 @@ export class OpenFigiClient {
     this.minRequestIntervalMs =
       options.minRequestIntervalMs ??
       (keyed ? DEFAULT_REQUEST_INTERVAL_MS_WITH_KEY : DEFAULT_REQUEST_INTERVAL_MS);
+    this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.rateLimitBackoffMs = options.rateLimitBackoffMs ?? RATE_LIMIT_BACKOFF_MS;
+    this.retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
     this.maxJobsPerRequest = keyed
       ? OPENFIGI_MAX_JOBS_PER_REQUEST_WITH_KEY
       : OPENFIGI_MAX_JOBS_PER_REQUEST;
@@ -147,17 +167,28 @@ export class OpenFigiClient {
     };
     this.fetcher =
       options.fetcher ??
-      ((url, init) => fetch(url, init) as unknown as Promise<FigiResponse>);
+      ((url, init) =>
+        fetch(url, {
+          ...init,
+          signal: AbortSignal.timeout(this.requestTimeoutMs),
+        }) as unknown as Promise<FigiResponse>);
   }
 
   get observedRateLimitHits(): number {
     return this.rateLimitHits;
   }
 
-  private async pace(): Promise<void> {
-    const wait = this.nextRequestAt - Date.now();
-    if (wait > 0) await sleep(wait);
-    this.nextRequestAt = Date.now() + this.minRequestIntervalMs;
+  private pace(): Promise<void> {
+    const slot = this.paceQueue.then(async () => {
+      let wait = this.nextRequestAt - Date.now();
+      while (wait > 0) {
+        await sleep(wait);
+        wait = this.nextRequestAt - Date.now();
+      }
+      this.nextRequestAt = Math.max(this.nextRequestAt, Date.now() + this.minRequestIntervalMs);
+    });
+    this.paceQueue = slot.catch(() => undefined);
+    return slot;
   }
 
   /**
@@ -165,8 +196,9 @@ export class OpenFigiClient {
    *
    * Returns one entry per input, in input order, so a caller can pair results
    * with requests without matching on identifiers. A request-level failure
-   * throws — it must not be recorded as `not_found`, because a receipt saying
-   * "no such security" is permanent and a network blip is not.
+   * throws, and a per-item OpenFIGI `error` returns `outcome: "error"` —
+   * neither is recorded as `not_found`, because a receipt saying "no such
+   * security" is permanent and a transient or item-level error is not.
    */
   async mapBatch(cusips: readonly string[]): Promise<FigiMapping[]> {
     if (cusips.length === 0) return [];
@@ -197,25 +229,47 @@ export class OpenFigiClient {
         }
         return results.map((result, index) => this.toMapping(cusips[index]!, result));
       } catch (error: unknown) {
-        void error;
+        const message = error instanceof Error ? error.message : String(error);
         if (status === 429) {
           // Slow down rather than hammering: being blocked costs more than the
           // run saves, and we cannot read their published limit to tune against.
           this.rateLimitHits += 1;
-          this.nextRequestAt = Date.now() + RATE_LIMIT_BACKOFF_MS;
+          this.nextRequestAt = Math.max(this.nextRequestAt, Date.now() + this.rateLimitBackoffMs);
           if (attempt < MAX_RETRIES) continue;
         }
         if (attempt < MAX_RETRIES && (status === undefined || status >= 500)) {
-          await sleep(2_000 * (attempt + 1));
+          await sleep(this.retryDelayMs * (attempt + 1));
           continue;
         }
-        throw new Error(`openfigi mapping failed (HTTP ${status ?? "?"}): ${cusips.join(",")}`);
+        throw new Error(
+          `openfigi mapping failed (HTTP ${status ?? "?"}): ${message} (${cusips.join(",")})`,
+          { cause: error },
+        );
       }
     }
     throw new Error(`openfigi mapping exhausted retries: ${cusips.join(",")}`);
   }
 
   private toMapping(cusip: string, result: OpenFigiResult): FigiMapping {
+    if (!result || typeof result !== "object") {
+      throw new Error(`malformed OpenFIGI result for ${cusip}`);
+    }
+    const itemError = typeof result.error === "string" ? result.error.trim() : "";
+    if (itemError) {
+      return {
+        cusip,
+        outcome: "error",
+        error: itemError,
+        shareClassFigi: null,
+        usTicker: null,
+        tickers: [],
+        securityType: null,
+        marketSector: null,
+        name: null,
+        venueRows: 0,
+      };
+    }
+
     const rows = result.data ?? [];
     if (rows.length === 0) {
       return {

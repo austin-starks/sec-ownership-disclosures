@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.2
+
+- Revisit unresolved 13F value units when filing metadata arrives and keep resolved holdings stable on repeated imports.
+- Publish complete local archive objects atomically across concurrent backfills. This release also hardens SEC and OpenFIGI retries, point-in-time ticker resolution, downloads and SQLite materialization.
+
 ## 0.5.1
 
 - Tightened 13F whole-dollar vs. thousands unit inference (`thirteenFValueUnits`) so genuine post-2023 penny-stock and warrant books are not falsely scaled by 1,000, and scoped peer-CUSIP cross-checks strictly to independent managers (`cik`) per reporting period with `availableAt <= filing.availableAt` (no look-ahead from later amendments).

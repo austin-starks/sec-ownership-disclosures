@@ -32,7 +32,7 @@ import type { SecHttp } from "../sources/http";
 
 const FORM_13F_INDEX_URL = "https://www.sec.gov/data-research/sec-markets-data/form-13f-data-sets";
 
-interface CliOptions {
+export interface CliOptions {
   dataset: "form345" | "form13f";
   from: string | null;
   to: string | null;
@@ -56,17 +56,47 @@ function argValue(argv: string[], flag: string): string | null {
   return index >= 0 && index + 1 < argv.length ? (argv[index + 1] as string) : null;
 }
 
+function envValue(env: NodeJS.ProcessEnv, name: string): string | null {
+  const value = env[name]?.trim();
+  return value ? value : null;
+}
+
 function parseYearQuarter(value: string): { year: number; quarter: 1 | 2 | 3 | 4 } {
   const match = /^(\d{4})q([1-4])$/.exec(value);
   if (!match || !match[1] || !match[2]) throw new Error(`quarter must look like 2006q1, got "${value}"`);
   return { year: Number(match[1]), quarter: Number(match[2]) as 1 | 2 | 3 | 4 };
 }
 
-function parseOptions(argv: string[]): CliOptions {
+export function parseOptions(argv: string[], env: NodeJS.ProcessEnv = process.env): CliOptions {
   const dataset = argValue(argv, "--dataset");
   if (dataset !== "form345" && dataset !== "form13f") throw new Error("--dataset must be form345 or form13f");
   const store = argValue(argv, "--store") ?? "tigris";
   if (store !== "tigris" && store !== "fs") throw new Error("--store must be tigris or fs");
+
+  const maxItemsRaw = argValue(argv, "--max-items");
+  const maxItems = maxItemsRaw !== null ? Number(maxItemsRaw) : null;
+  if (maxItems !== null && (!Number.isInteger(maxItems) || maxItems < 0)) {
+    throw new Error(`--max-items must be a non-negative integer, got "${maxItemsRaw}"`);
+  }
+
+  const userAgent = argValue(argv, "--user-agent")?.trim() || envValue(env, "SEC_USER_AGENT");
+  if (!userAgent) {
+    throw new Error(
+      "SEC requires a contact User-Agent; pass --user-agent \"YourApp (you@example.com)\" or set SEC_USER_AGENT"
+    );
+  }
+
+  const tigrisBucket =
+    argValue(argv, "--tigris-bucket")?.trim() ||
+    envValue(env, "TIGRIS_BUCKET") ||
+    envValue(env, "S3_BUCKET") ||
+    "";
+  if (store === "tigris" && !tigrisBucket) {
+    throw new Error(
+      "--store tigris requires a bucket; pass --tigris-bucket <bucket> or set TIGRIS_BUCKET (or use --store fs)"
+    );
+  }
+
   return {
     dataset,
     from: argValue(argv, "--from"),
@@ -74,17 +104,34 @@ function parseOptions(argv: string[]): CliOptions {
     discover: argv.includes("--discover"),
     shard: parseShard(argValue(argv, "--shard") ?? "0/1"),
     batchSize: Number(argValue(argv, "--batch-size") ?? "1"),
-    maxItems: argValue(argv, "--max-items") ? Number(argValue(argv, "--max-items") as string) : null,
+    maxItems,
     maxPasses: Number(argValue(argv, "--max-passes") ?? "100"),
     run: argv.includes("--run"),
     store,
     fsRoot: argValue(argv, "--fs-root") ?? "/tmp/sec-backfill",
-    tigrisBucket: argValue(argv, "--tigris-bucket") ?? "nexustrade-parquet",
-    tigrisEndpoint: argValue(argv, "--tigris-endpoint") ?? "https://fly.storage.tigris.dev",
-    tigrisPrefix: argValue(argv, "--tigris-prefix") ?? "sec-ownership",
+    tigrisBucket,
+    tigrisEndpoint:
+      argValue(argv, "--tigris-endpoint")?.trim() ||
+      envValue(env, "TIGRIS_ENDPOINT") ||
+      envValue(env, "S3_ENDPOINT") ||
+      "https://fly.storage.tigris.dev",
+    tigrisPrefix:
+      argValue(argv, "--tigris-prefix")?.trim() ||
+      envValue(env, "TIGRIS_PREFIX") ||
+      "sec-ownership",
     roundId: argValue(argv, "--round") ?? `backfill-${new Date().toISOString().slice(0, 10)}`,
-    userAgent: argValue(argv, "--user-agent") ?? "NexusTrade (austin@nexustrade.io)",
+    userAgent,
   };
+}
+
+export function selectPendingWork<T extends { identity: string }>(
+  items: readonly T[],
+  shard: Shard,
+  finished: ReadonlySet<string>,
+  maxItems: number | null,
+): T[] {
+  const pending = pendingForShard(items, (item) => item.identity, shard, finished);
+  return maxItems !== null ? pending.slice(0, maxItems) : pending;
 }
 
 interface WorkItem extends QuarterIdentity {
@@ -136,8 +183,7 @@ async function main(): Promise<void> {
 
   const items = await listWork(http, options);
   const finished = await receipts.finished();
-  let pending = pendingForShard(items, (item) => item.identity, options.shard, finished);
-  if (options.maxItems !== null) pending = pending.slice(0, options.maxItems);
+  const pending = selectPendingWork(items, options.shard, finished, options.maxItems);
   const progress = await readProgress(receipts);
 
   console.log(
@@ -155,7 +201,7 @@ async function main(): Promise<void> {
   const summary = await runRound({
     shard: options.shard,
     receipts,
-    list: async () => (options.maxItems !== null ? items.slice(0, options.maxItems) : items),
+    list: async () => pending,
     identityOf: (item: WorkItem) => item.identity,
     process: async (batch) => {
       const out: Array<{ identity: string; body: Buffer }> = [];
@@ -196,7 +242,9 @@ async function main(): Promise<void> {
   console.log(`round complete=${summary.complete} passes=${summary.passes.length}`);
 }
 
-main().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : error);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : error);
+    process.exit(1);
+  });
+}

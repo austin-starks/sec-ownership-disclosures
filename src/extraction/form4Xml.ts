@@ -93,7 +93,7 @@ export function parseEdgarOwnershipSubmission(
     `${accession} FILED AS OF DATE`
   );
   const start = submission.indexOf(DOCUMENT_OPEN);
-  const end = submission.indexOf(DOCUMENT_CLOSE);
+  const end = start < 0 ? -1 : submission.indexOf(DOCUMENT_CLOSE, start);
   if (start < 0 || end < start) throw new Error(`EDGAR submission ${accession} has no ownershipDocument`);
   const $ = load(submission.slice(start, end + DOCUMENT_CLOSE.length), { xmlMode: true });
   const document = $("ownershipDocument").first();

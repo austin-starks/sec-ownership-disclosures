@@ -7,10 +7,10 @@
  * file is verified against its digest before it is moved into place, and a file
  * already present with the right digest is reused.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdir, rename, statfs, unlink, writeFile } from "node:fs/promises";
-import { dirname, posix, resolve } from "node:path";
+import { mkdir, rename, stat, statfs, unlink, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, posix, relative, resolve, sep } from "node:path";
 
 export const PUBLIC_SEC_OWNERSHIP_DATASET = "austin-starks/sec-ownership-disclosures";
 const DEFAULT_REVISION = "main";
@@ -276,11 +276,25 @@ async function raceWithTimeout<T>(
   }
 }
 
+class SizeMismatchError extends Error {
+  public override readonly name = "SizeMismatchError";
+}
+
+function resolveInsideDirectory(rootDirectory: string, relativePath: string): string {
+  const target = resolve(rootDirectory, relativePath);
+  const rel = relative(rootDirectory, target);
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error(`${relativePath} resolves outside ${rootDirectory}`);
+  }
+  return target;
+}
+
 async function readStreamWithInactivityTimeout(
   reader: DownloadBodyReader,
   controller: AbortController,
   url: string,
   timeoutMs: number,
+  maxBytes?: number,
 ): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let totalBytes = 0;
@@ -307,8 +321,15 @@ async function readStreamWithInactivityTimeout(
       if (done) return Buffer.concat(chunks, totalBytes);
       if (value && value.byteLength > 0) {
         armTimer();
-        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
         totalBytes += value.byteLength;
+        if (maxBytes !== undefined && totalBytes > maxBytes) {
+          controller.abort();
+          void reader.cancel?.().catch(() => undefined);
+          throw new SizeMismatchError(
+            `${url}: stream exceeded declared size (does not match the snapshot's ${maxBytes} bytes)`,
+          );
+        }
+        chunks.push(Buffer.from(value));
       }
     }
   };
@@ -371,6 +392,7 @@ async function attemptDownload<T>(
         controller,
         url,
         timeoutMs,
+        expectedBytes,
       );
       return { ok: true, value: decode.fromBuffer(buffer) };
     }
@@ -389,7 +411,7 @@ async function attemptDownload<T>(
   } catch (error) {
     return {
       ok: false,
-      retryable: true,
+      retryable: !(error instanceof SizeMismatchError),
       error: error instanceof Error ? error : new Error(String(error)),
     };
   }
@@ -501,12 +523,12 @@ export async function downloadSecOwnershipDataset(
   let reusedFiles = 0;
   let bytes = 0;
   for (const file of wanted) {
-    const target = resolve(root, file.publicPath);
-    if (!target.startsWith(root)) throw new Error(`${file.publicPath} resolves outside ${root}`);
+    const target = resolveInsideDirectory(root, file.publicPath);
     await mkdir(dirname(target), { recursive: true });
 
     try {
-      if ((await sha256OfFile(target)) === file.sha256) {
+      const existing = await stat(target);
+      if (existing.size === file.size && (await sha256OfFile(target)) === file.sha256) {
         reusedFiles += 1;
         bytes += file.size;
         onProgress?.(`reused ${file.publicPath}`);
@@ -526,21 +548,39 @@ export async function downloadSecOwnershipDataset(
       requestOptions,
       file.size,
     );
+    if (body.byteLength !== file.size) {
+      throw new Error(
+        `${file.publicPath}: size ${body.byteLength} does not match the snapshot's ${file.size}`,
+      );
+    }
     const digest = createHash("sha256").update(body).digest("hex");
     if (digest !== file.sha256) {
       throw new Error(`${file.publicPath}: sha256 ${digest} does not match the snapshot's ${file.sha256}`);
     }
-    // Write beside the target, then rename: an interrupted download never
-    // leaves a truncated file that the next run would reuse as valid.
-    const temporary = `${target}.partial`;
-    await writeFile(temporary, body);
-    await rename(temporary, target);
+    // Write beside the target with a unique temp name, then rename: an
+    // interrupted or concurrent download never leaves a truncated file.
+    const temporary = `${target}.partial-${process.pid}-${randomUUID()}`;
+    try {
+      await writeFile(temporary, body);
+      await rename(temporary, target);
+    } catch (error) {
+      await removePartial(temporary);
+      throw error;
+    }
     downloadedFiles += 1;
     bytes += body.byteLength;
     onProgress?.(`downloaded ${file.publicPath} (${(body.byteLength / 1e6).toFixed(1)} MB)`);
   }
 
-  await writeFile(resolve(root, "snapshot.json"), JSON.stringify(snapshot, null, 2));
+  const snapshotTarget = resolve(root, "snapshot.json");
+  const snapshotTemporary = `${snapshotTarget}.partial-${process.pid}-${randomUUID()}`;
+  try {
+    await writeFile(snapshotTemporary, JSON.stringify(snapshot, null, 2));
+    await rename(snapshotTemporary, snapshotTarget);
+  } catch (error) {
+    await removePartial(snapshotTemporary);
+    throw error;
+  }
   return {
     dataset,
     destination: root,

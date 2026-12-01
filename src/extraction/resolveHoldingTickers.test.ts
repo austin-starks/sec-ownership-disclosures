@@ -1,3 +1,4 @@
+import { endOfDayNewYork } from "../utils/disclosureDates";
 import type { ThirteenFDatasetRows, ThirteenFHoldingRow } from "./infoTable";
 import { resolveHoldingTickers } from "./resolveHoldingTickers";
 
@@ -128,5 +129,41 @@ describe("resolveHoldingTickers", () => {
     resolveHoldingTickers(rows, []);
 
     expect(rows.holdings[0]!.resolvedTicker).toBeNull();
+  });
+
+  it("resolves endOfDayNewYork availableAt on the New York filing date, not UTC filingDate + 1", () => {
+    // endOfDayNewYork("2024-05-15") is 2024-05-16T03:59:59.999Z (EDT) and
+    // endOfDayNewYork("2024-02-14") is 2024-02-15T04:59:59.999Z (EST).
+    // Slicing UTC shifted every 13F holding forward by 1 day.
+    const summerFinalDay: ThirteenFHoldingRow = {
+      ...holding("111111101", "2024-05-15"),
+      availableAt: endOfDayNewYork("2024-05-15"),
+    };
+    const winterFinalDay: ThirteenFHoldingRow = {
+      ...holding("222222102", "2024-02-14"),
+      availableAt: endOfDayNewYork("2024-02-14"),
+    };
+    const dayBeforeRename: ThirteenFHoldingRow = {
+      ...holding("30303M102", "2022-06-08"),
+      availableAt: endOfDayNewYork("2022-06-08"),
+    };
+    const dayOfRename: ThirteenFHoldingRow = {
+      ...holding("30303M102", "2022-06-09"),
+      availableAt: endOfDayNewYork("2022-06-09"),
+    };
+
+    const rows = dataset([summerFinalDay, winterFinalDay, dayBeforeRename, dayOfRename]);
+    const report = resolveHoldingTickers(rows, [
+      { cusip: "111111101", ticker: "LAST", fromDate: "2020-01-01", toDate: "2024-05-15" },
+      { cusip: "222222102", ticker: "WINT", fromDate: "2020-01-01", toDate: "2024-02-14" },
+      { cusip: "30303M102", ticker: "FB", fromDate: "2012-05-18", toDate: "2022-06-08" },
+      { cusip: "30303M102", ticker: "META", fromDate: "2022-06-09", toDate: null },
+    ]);
+
+    expect(summerFinalDay.resolvedTicker).toBe("LAST");
+    expect(winterFinalDay.resolvedTicker).toBe("WINT");
+    expect(dayBeforeRename.resolvedTicker).toBe("FB");
+    expect(dayOfRename.resolvedTicker).toBe("META");
+    expect(report).toEqual({ resolved: 4, unresolved: 0, unresolvedCusips: 0, outsideEverySpan: 0 });
   });
 });
