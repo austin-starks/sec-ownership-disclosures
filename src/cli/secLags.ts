@@ -16,24 +16,71 @@ function argValue(argv: string[], flag: string): string | null {
   return index >= 0 && index + 1 < argv.length ? (argv[index + 1] as string) : null;
 }
 
+function envValue(env: NodeJS.ProcessEnv, name: string): string | null {
+  const value = env[name]?.trim();
+  return value ? value : null;
+}
+
+export interface LagsCliOptions {
+  store: "tigris" | "fs";
+  run: boolean;
+  roundId: string;
+  fsRoot: string;
+  tigrisBucket: string;
+  tigrisEndpoint: string;
+  tigrisPrefix: string;
+}
+
+export function parseLagsOptions(
+  argv: string[],
+  env: NodeJS.ProcessEnv = process.env,
+): LagsCliOptions {
+  const store = argValue(argv, "--store") ?? "tigris";
+  if (store !== "tigris" && store !== "fs") throw new Error("--store must be tigris or fs");
+  const tigrisBucket =
+    argValue(argv, "--tigris-bucket")?.trim() ||
+    envValue(env, "TIGRIS_BUCKET") ||
+    envValue(env, "S3_BUCKET") ||
+    "";
+  if (store === "tigris" && !tigrisBucket) {
+    throw new Error(
+      "--store tigris requires a bucket; pass --tigris-bucket <bucket> or set TIGRIS_BUCKET (or use --store fs)"
+    );
+  }
+  return {
+    store,
+    run: argv.includes("--run"),
+    roundId: argValue(argv, "--round") ?? "",
+    fsRoot: argValue(argv, "--fs-root") ?? "/tmp/sec-backfill",
+    tigrisBucket,
+    tigrisEndpoint:
+      argValue(argv, "--tigris-endpoint")?.trim() ||
+      envValue(env, "TIGRIS_ENDPOINT") ||
+      envValue(env, "S3_ENDPOINT") ||
+      "https://fly.storage.tigris.dev",
+    tigrisPrefix:
+      argValue(argv, "--tigris-prefix")?.trim() ||
+      envValue(env, "TIGRIS_PREFIX") ||
+      "sec-ownership",
+  };
+}
+
 function quantile(sorted: number[], q: number): number | null {
   if (sorted.length === 0) return null;
   return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] ?? null;
 }
 
 async function main(): Promise<void> {
-  const argv = process.argv.slice(2);
-  const storeName = argValue(argv, "--store") ?? "tigris";
-  const run = argv.includes("--run");
-  const roundId = argValue(argv, "--round") ?? "";
+  const options = parseLagsOptions(process.argv.slice(2));
+  const { run, roundId } = options;
   const store: DataStore =
-    storeName === "fs"
-      ? new FileDataStore(argValue(argv, "--fs-root") ?? "/tmp/sec-backfill")
+    options.store === "fs"
+      ? new FileDataStore(options.fsRoot)
       : new S3DataStore({
-          bucket: argValue(argv, "--tigris-bucket") ?? "nexustrade-parquet",
-          endpoint: argValue(argv, "--tigris-endpoint") ?? "https://fly.storage.tigris.dev",
+          bucket: options.tigrisBucket,
+          endpoint: options.tigrisEndpoint,
           region: "auto",
-          keyPrefix: argValue(argv, "--tigris-prefix") ?? "sec-ownership",
+          keyPrefix: options.tigrisPrefix,
         });
 
   const rawPrefix = "raw/sec13f/datasets";
@@ -99,7 +146,9 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : error);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : error);
+    process.exit(1);
+  });
+}

@@ -73,7 +73,12 @@ function isOrdinaryShareHolding(holding: ThirteenFHoldingRow): boolean {
 }
 
 function reportingPeriodKey(filing: ThirteenFFilingRow): string {
-  return filing.periodOfReport ?? filing.reportCalendarOrQuarter ?? "";
+  const period = filing.periodOfReport?.trim() || filing.reportCalendarOrQuarter?.trim();
+  return period ? `period:${period}` : `undated:${filing.accession}`;
+}
+
+function isAlreadyNormalized(holding: ThirteenFHoldingRow): boolean {
+  return holding.valueUnitSource !== null && holding.valueUnitSource !== undefined;
 }
 
 function filingsByAccession(filings: readonly ThirteenFFilingRow[]): Map<string, ThirteenFFilingRow> {
@@ -154,14 +159,39 @@ export function normalizeThirteenFValuesToDollars(
 
   // Only ordinary common-share rows: principal amounts, options, and warrants
   // are not common-share counts/prices and would poison the median.
+  const unnormalizedAccessions = new Set<string>();
+  const alreadyNormalizedDollarAccessions = new Set<string>();
+  for (const holding of rows.holdings as ThirteenFHoldingRow[]) {
+    if (holding.value === null || holding.value === undefined) continue;
+    if (isAlreadyNormalized(holding)) {
+      if (holding.valueUnitSource !== "unknown") {
+        alreadyNormalizedDollarAccessions.add(holding.accession);
+      }
+    } else {
+      unnormalizedAccessions.add(holding.accession);
+    }
+  }
+  for (const accession of unnormalizedAccessions) {
+    alreadyNormalizedDollarAccessions.delete(accession);
+  }
+
   const impliedPrices = new Map<string, number[]>();
   const accessionCusipPrices = new Map<string, Map<string, number[]>>();
   for (const holding of rows.holdings as ThirteenFHoldingRow[]) {
     if (!isOrdinaryShareHolding(holding)) continue;
+    const useForAccession = unnormalizedAccessions.has(holding.accession)
+      ? !isAlreadyNormalized(holding)
+      : alreadyNormalizedDollarAccessions.has(holding.accession) &&
+        isAlreadyNormalized(holding) &&
+        holding.valueUnitSource !== "unknown";
+    if (!useForAccession) continue;
+
     const impliedPrice = holding.value! / holding.sharesAmount!;
-    const prices = impliedPrices.get(holding.accession) ?? [];
-    prices.push(impliedPrice);
-    impliedPrices.set(holding.accession, prices);
+    if (unnormalizedAccessions.has(holding.accession)) {
+      const prices = impliedPrices.get(holding.accession) ?? [];
+      prices.push(impliedPrice);
+      impliedPrices.set(holding.accession, prices);
+    }
 
     if (holding.cusip && holding.cusip !== PLACEHOLDER_CUSIP && filingMap.has(holding.accession)) {
       let byCusip = accessionCusipPrices.get(holding.accession);
@@ -190,6 +220,8 @@ export function normalizeThirteenFValuesToDollars(
   // updated to its latest observation knowable at `availableAt <= filing.availableAt`.
   // Future filings and amendments never retroactively alter earlier filings, and a
   // manager's own amendments never give it a second vote or vote on itself.
+  // Undated filings (missing both periodOfReport and reportCalendarOrQuarter)
+  // are keyed individually so filings from different years are never pooled.
   const filingsByPeriod = new Map<string, ThirteenFFilingRow[]>();
   for (const filing of filingMap.values()) {
     const period = reportingPeriodKey(filing);
@@ -200,6 +232,10 @@ export function normalizeThirteenFValuesToDollars(
 
   const scaleByAccession = new Map<string, boolean>();
   const sourceByAccession = new Map<string, string>();
+  for (const accession of alreadyNormalizedDollarAccessions) {
+    scaleByAccession.set(accession, false);
+  }
+
   for (const periodFilings of filingsByPeriod.values()) {
     periodFilings.sort(
       (left, right) =>
@@ -207,6 +243,19 @@ export function normalizeThirteenFValuesToDollars(
         left.accession.localeCompare(right.accession),
     );
     const latestByCusipAndCik = new Map<string, Map<string, number>>();
+    const recordPeerObservation = (filing: ThirteenFFilingRow, shouldScale: boolean): void => {
+      const medians = filingCusipMedians.get(filing.accession);
+      if (!medians) return;
+      for (const [cusip, rawMedian] of medians) {
+        const dollarPrice = shouldScale ? rawMedian * THOUSANDS_TO_DOLLARS : rawMedian;
+        let byCik = latestByCusipAndCik.get(cusip);
+        if (!byCik) {
+          byCik = new Map<string, number>();
+          latestByCusipAndCik.set(cusip, byCik);
+        }
+        byCik.set(filing.cik, dollarPrice);
+      }
+    };
 
     let batchStart = 0;
     while (batchStart < periodFilings.length) {
@@ -220,20 +269,19 @@ export function normalizeThirteenFValuesToDollars(
       }
 
       // Incorporate all filings knowable at `batchTime` (latest per CIK per CUSIP).
+      // Already-decided/already-normalized filings use their settled unit; new
+      // filings in this timestamp slice start from their date prior.
       for (let i = batchStart; i < batchEnd; i += 1) {
         const filing = periodFilings[i]!;
-        const byDate = byDateByAccession.get(filing.accession)!;
-        const medians = filingCusipMedians.get(filing.accession);
-        if (!medians) continue;
-        for (const [cusip, rawMedian] of medians) {
-          const dollarPrior = byDate ? rawMedian * THOUSANDS_TO_DOLLARS : rawMedian;
-          let byCik = latestByCusipAndCik.get(cusip);
-          if (!byCik) {
-            byCik = new Map<string, number>();
-            latestByCusipAndCik.set(cusip, byCik);
-          }
-          byCik.set(filing.cik, dollarPrior);
+        if (
+          !unnormalizedAccessions.has(filing.accession) &&
+          !alreadyNormalizedDollarAccessions.has(filing.accession)
+        ) {
+          continue;
         }
+        const initialScale =
+          scaleByAccession.get(filing.accession) ?? byDateByAccession.get(filing.accession)!;
+        recordPeerObservation(filing, initialScale);
       }
 
       // Cache sorted peer pools lazily for CUSIPs queried in this `batchTime` slice.
@@ -249,6 +297,7 @@ export function normalizeThirteenFValuesToDollars(
       for (let i = batchStart; i < batchEnd; i += 1) {
         const filing = periodFilings[i]!;
         const { accession, cik } = filing;
+        if (!unnormalizedAccessions.has(accession)) continue;
         const byDate = byDateByAccession.get(accession)!;
         const cusipMedians = filingCusipMedians.get(accession);
         if (cusipMedians) {
@@ -303,12 +352,25 @@ export function normalizeThirteenFValuesToDollars(
         sourceByAccession.set(accession, "median");
       }
 
+      // Commit this batch's settled `scaleByAccession` verdicts into the peer
+      // pool so later batches compare against decided dollar prices rather than
+      // raw date priors.
+      for (let i = batchStart; i < batchEnd; i += 1) {
+        const filing = periodFilings[i]!;
+        const decidedScale = scaleByAccession.get(filing.accession);
+        if (decidedScale !== undefined) recordPeerObservation(filing, decidedScale);
+      }
+
       batchStart = batchEnd;
     }
   }
 
   for (const holding of rows.holdings as ThirteenFHoldingRow[]) {
     if (holding.value === null || holding.value === undefined) continue;
+    if (isAlreadyNormalized(holding)) {
+      report.untouched += 1;
+      continue;
+    }
     const scale = scaleByAccession.get(holding.accession);
     if (scale === undefined) {
       holding.valueUnitSource = "unknown";

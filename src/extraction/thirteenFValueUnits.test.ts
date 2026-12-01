@@ -115,16 +115,18 @@ describe("normalizeThirteenFValuesToDollars", () => {
     expect(report.untouched).toBe(0);
   });
 
-  it("scales by exactly 1000, which a second pass would compound to a million", () => {
-    // Guarding the property that makes this function single-use: the publish
-    // path must never run it against rows read back from a published shard.
+  it("is idempotent: a second pass skips rows that already carry valueUnitSource", () => {
     const rows = dataset([filing("A", "2019-08-14")], [holding("A", 7)]);
 
-    normalizeThirteenFValuesToDollars(rows);
+    const first = normalizeThirteenFValuesToDollars(rows);
     expect(rows.holdings[0]!.value).toBe(7_000);
+    expect(rows.holdings[0]!.valueUnitSource).toBe("date");
+    expect(first).toMatchObject({ scaled: 1, untouched: 0 });
 
-    normalizeThirteenFValuesToDollars(rows);
-    expect(rows.holdings[0]!.value).toBe(7_000_000);
+    const second = normalizeThirteenFValuesToDollars(rows);
+    expect(rows.holdings[0]!.value).toBe(7_000);
+    expect(rows.holdings[0]!.valueUnitSource).toBe("date");
+    expect(second).toMatchObject({ scaled: 0, untouched: 1, overrodeDate: 0, decidedByDateAlone: 0 });
   });
 });
 
@@ -381,5 +383,67 @@ describe("the filing decides its own unit, with the date as a prior", () => {
     expect(rows.holdings[19]!.value).toBe(600_000);
     expect(report.scaled).toBe(20);
     expect(report.overrodeDate).toBe(1);
+  });
+
+  it("does not pool undated filings from different years under an empty period key", () => {
+    const cusips = ["111111101", "222222102", "333333103", "444444104", "555555105"];
+    // Two 2015 undated filings report a stock at $500/share (thousands -> 0.50).
+    const oldHighPrice = (accession: string) =>
+      cusips.map((cusip) => ({ ...shares(accession, 500, 1_000), cusip }));
+    // A 2024 undated filing holds the same CUSIPs after a 1000-for-1 split/collapse
+    // cleanly in whole dollars at $0.50/share. If pooled under "", the 2015 $500
+    // peers would yield medianRatio = 0.001 and erroneously multiply 2024 by 1000.
+    const recentDollars = cusips.map((cusip) => ({ ...shares("UNDATED-2024", 50_000, 100_000), cusip }));
+
+    const rows = dataset(
+      [
+        { ...filing("UNDATED-2015-A", "2015-05-15"), cik: "0000000001" },
+        { ...filing("UNDATED-2015-B", "2015-05-15"), cik: "0000000002" },
+        { ...filing("UNDATED-2024", "2024-05-15"), cik: "0000000003" },
+      ],
+      [...oldHighPrice("UNDATED-2015-A"), ...oldHighPrice("UNDATED-2015-B"), ...recentDollars],
+    );
+
+    normalizeThirteenFValuesToDollars(rows);
+
+    const recent = rows.holdings.filter((h) => h.accession === "UNDATED-2024");
+    expect(recent.every((h) => h.value === 50_000)).toBe(true);
+  });
+
+  it("propagates earlier peers' settled scaleByAccession verdict to later batches in the same period", () => {
+    const cusips = ["111111101", "222222102", "333333103", "444444104", "555555105"];
+    const thousandsBook = (accession: string) =>
+      cusips.map((cusip) => ({
+        ...shares(accession, 100, 2_000), // $50/share reported in thousands (raw $0.05) -> $100,000
+        cusip,
+      }));
+    const dollarsBook = (accession: string) =>
+      cusips.map((cusip) => ({
+        ...shares(accession, 100_000, 2_000), // $50/share reported in whole dollars -> $100,000
+        cusip,
+      }));
+
+    // At t1 (May 15), M1 and M2 both misreport in thousands post-2023 and override
+    // the date prior to scale=true ($50/share). At t2 (June 15), M3 (thousands) and
+    // M4 (dollars) must compare against M1/M2's settled $50/share, NOT raw $0.05/share.
+    const rows = dataset(
+      [
+        { ...filing("M1-MAY", "2024-05-15"), cik: "0000000001", periodOfReport: "2024-03-31" },
+        { ...filing("M2-MAY", "2024-05-15"), cik: "0000000002", periodOfReport: "2024-03-31" },
+        { ...filing("M3-JUN-THOUSANDS", "2024-06-15"), cik: "0000000003", periodOfReport: "2024-03-31" },
+        { ...filing("M4-JUN-DOLLARS", "2024-06-15"), cik: "0000000004", periodOfReport: "2024-03-31" },
+      ],
+      [
+        ...thousandsBook("M1-MAY"),
+        ...thousandsBook("M2-MAY"),
+        ...thousandsBook("M3-JUN-THOUSANDS"),
+        ...dollarsBook("M4-JUN-DOLLARS"),
+      ],
+    );
+
+    normalizeThirteenFValuesToDollars(rows);
+
+    expect(rows.holdings.filter((h) => h.accession === "M3-JUN-THOUSANDS").every((h) => h.value === 100_000)).toBe(true);
+    expect(rows.holdings.filter((h) => h.accession === "M4-JUN-DOLLARS").every((h) => h.value === 100_000)).toBe(true);
   });
 });
