@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1
+
+- Tightened 13F whole-dollar vs. thousands unit inference (`thirteenFValueUnits`) so genuine post-2023 penny-stock and warrant books are not falsely scaled by 1,000, and scoped peer-CUSIP cross-checks strictly to independent managers (`cik`) per reporting period with `availableAt <= filing.availableAt` (no look-ahead from later amendments).
+- Added per-request connection/header timeouts, chunk-inactivity streaming timeouts (so large progressing files like the 271 MB 2025 holdings parquet complete cleanly), and exponential-backoff retries on transient 408/429/5xx/network errors while failing fast on 404/4xx.
+
 ## 0.5.0
 
 ### Insider filings carry a point-in-time CEO flag
