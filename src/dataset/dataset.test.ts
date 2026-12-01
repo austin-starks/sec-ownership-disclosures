@@ -131,6 +131,143 @@ describe("downloadSecOwnershipDataset", () => {
     const rogue = { ...snapshotFor(Buffer.from("x")), tables: { arbitrary_table: { rows: 0, years: [], manifests: [] } } };
     expect(() => parseSecOwnershipDatasetSnapshot(rogue)).toThrow(/unknown table/);
   });
+
+  it("retries transient 429, 5xx, and network errors and succeeds", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "sec-dataset-retry-"));
+    const body = Buffer.from("parquet-bytes");
+    const snapshot = snapshotFor(body);
+    let snapshotAttempts = 0;
+    let fileAttempts = 0;
+
+    const result = await downloadSecOwnershipDataset({
+      destination,
+      retries: 3,
+      retryDelayMs: 1,
+      fetcher: async (url) => {
+        if (url.endsWith("snapshot.json")) {
+          snapshotAttempts += 1;
+          if (snapshotAttempts === 1) {
+            return {
+              ok: false,
+              status: 503,
+              statusText: "Service Unavailable",
+              text: async () => "busy",
+              arrayBuffer: async () => new ArrayBuffer(0),
+            };
+          }
+          const payload = Buffer.from(JSON.stringify(snapshot));
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            text: async () => payload.toString("utf8"),
+            arrayBuffer: async () =>
+              payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength) as ArrayBuffer,
+          };
+        }
+
+        fileAttempts += 1;
+        if (fileAttempts === 1) throw new Error("ECONNRESET");
+        if (fileAttempts === 2) {
+          return {
+            ok: false,
+            status: 429,
+            statusText: "Too Many Requests",
+            text: async () => "rate limited",
+            arrayBuffer: async () => new ArrayBuffer(0),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          text: async () => body.toString("utf8"),
+          arrayBuffer: async () =>
+            body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength) as ArrayBuffer,
+        };
+      },
+    });
+
+    expect(snapshotAttempts).toBe(2);
+    expect(fileAttempts).toBe(3);
+    expect(result.downloadedFiles).toBe(1);
+    expect(await readFile(join(destination, "data/insider_transactions/2024.parquet"))).toEqual(body);
+  });
+
+  it("does not retry 404 responses on snapshot or parquet files", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "sec-dataset-404-"));
+    let snapshotCalls = 0;
+    await expect(
+      downloadSecOwnershipDataset({
+        destination,
+        retries: 3,
+        retryDelayMs: 1,
+        fetcher: async () => {
+          snapshotCalls += 1;
+          return {
+            ok: false,
+            status: 404,
+            statusText: "Not Found",
+            text: async () => "",
+            arrayBuffer: async () => new ArrayBuffer(0),
+          };
+        },
+      }),
+    ).rejects.toThrow(/HTTP 404/);
+    expect(snapshotCalls).toBe(1);
+
+    const body = Buffer.from("parquet-bytes");
+    const snapshot = snapshotFor(body);
+    let fileCalls = 0;
+    await expect(
+      downloadSecOwnershipDataset({
+        destination,
+        retries: 3,
+        retryDelayMs: 1,
+        fetcher: async (url) => {
+          if (url.endsWith("snapshot.json")) {
+            const payload = Buffer.from(JSON.stringify(snapshot));
+            return {
+              ok: true,
+              status: 200,
+              statusText: "OK",
+              text: async () => payload.toString("utf8"),
+              arrayBuffer: async () =>
+                payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength) as ArrayBuffer,
+            };
+          }
+          fileCalls += 1;
+          return {
+            ok: false,
+            status: 404,
+            statusText: "Not Found",
+            text: async () => "",
+            arrayBuffer: async () => new ArrayBuffer(0),
+          };
+        },
+      }),
+    ).rejects.toThrow(/HTTP 404/);
+    expect(fileCalls).toBe(1);
+  });
+
+  it("times out and aborts hanging requests", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "sec-dataset-timeout-"));
+    const signals: AbortSignal[] = [];
+    await expect(
+      downloadSecOwnershipDataset({
+        destination,
+        timeoutMs: 20,
+        retries: 1,
+        retryDelayMs: 1,
+        fetcher: async (_url, init) => {
+          if (init?.signal) signals.push(init.signal);
+          return new Promise(() => undefined);
+        },
+      }),
+    ).rejects.toThrow(/timed out/);
+    expect(signals).toHaveLength(2);
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+  });
 });
 
 describe("materializeSecOwnershipSqlite", () => {

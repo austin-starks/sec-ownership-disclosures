@@ -14,6 +14,9 @@ import { dirname, posix, resolve } from "node:path";
 
 export const PUBLIC_SEC_OWNERSHIP_DATASET = "austin-starks/sec-ownership-disclosures";
 const DEFAULT_REVISION = "main";
+const DEFAULT_TIMEOUT_MS = 120_000;
+const DEFAULT_RETRIES = 3;
+const DEFAULT_RETRY_DELAY_MS = 500;
 
 /** Tables the snapshot may carry. A snapshot naming anything else is rejected. */
 export const SEC_OWNERSHIP_DATASET_TABLES = [
@@ -104,9 +107,15 @@ interface DownloadResponse {
   ok: boolean;
   status: number;
   statusText: string;
+  body?: { cancel?: () => Promise<unknown> } | null;
   text(): Promise<string>;
   arrayBuffer(): Promise<ArrayBuffer>;
 }
+
+export type DatasetFetcher = (
+  url: string,
+  init?: { signal?: AbortSignal },
+) => Promise<DownloadResponse>;
 
 export interface DownloadSecOwnershipDatasetOptions {
   destination: string;
@@ -115,7 +124,13 @@ export interface DownloadSecOwnershipDatasetOptions {
   /** One year, or every year the table publishes. */
   year?: number | undefined;
   revision?: string | undefined;
-  fetcher?: (url: string) => Promise<DownloadResponse>;
+  /** Per-request timeout in milliseconds (default: 120_000). */
+  timeoutMs?: number | undefined;
+  /** Retry attempts for transient 408/429/5xx/network failures (default: 3). */
+  retries?: number | undefined;
+  /** Base exponential-backoff delay in milliseconds (default: 500). */
+  retryDelayMs?: number | undefined;
+  fetcher?: DatasetFetcher;
   onSnapshot?: (snapshot: SecOwnershipDatasetSnapshot) => void | Promise<void>;
   onPlan?: (plan: DatasetDownloadPlan) => void;
   onProgress?: (message: string) => void;
@@ -228,6 +243,85 @@ async function availableBytes(path: string): Promise<number> {
   }
 }
 
+function isRetryableHttpStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+async function attemptDownload<T>(
+  url: string,
+  formatHttpError: (status: number, statusText: string) => string,
+  readBody: (response: DownloadResponse) => Promise<T>,
+  fetcher: DatasetFetcher,
+  timeoutMs: number,
+): Promise<{ ok: true; value: T } | { ok: false; retryable: boolean; error: Error }> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error(`request timed out after ${timeoutMs}ms: ${url}`));
+    }, timeoutMs);
+  });
+
+  const run = async (): Promise<{ ok: true; value: T } | { ok: false; retryable: boolean; error: Error }> => {
+    const response = await fetcher(url, { signal: controller.signal });
+    if (!response.ok) {
+      await response.body?.cancel?.().catch(() => undefined);
+      return {
+        ok: false,
+        retryable: isRetryableHttpStatus(response.status),
+        error: new Error(formatHttpError(response.status, response.statusText)),
+      };
+    }
+    return { ok: true, value: await readBody(response) };
+  };
+
+  const pending = run();
+  // Prevent unhandled rejection if timeout settles first and the underlying fetch rejects later.
+  pending.catch(() => undefined);
+  try {
+    return await Promise.race([pending, timeoutPromise]);
+  } catch (error) {
+    return {
+      ok: false,
+      retryable: true,
+      error: error instanceof Error ? error : new Error(String(error)),
+    };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function downloadWithRetry<T>(
+  url: string,
+  formatHttpError: (status: number, statusText: string) => string,
+  readBody: (response: DownloadResponse) => Promise<T>,
+  options: {
+    fetcher: DatasetFetcher;
+    timeoutMs: number;
+    retries: number;
+    retryDelayMs: number;
+  },
+): Promise<T> {
+  let last: Error | null = null;
+  for (let attempt = 0; attempt <= options.retries; attempt += 1) {
+    const outcome = await attemptDownload(
+      url,
+      formatHttpError,
+      readBody,
+      options.fetcher,
+      options.timeoutMs,
+    );
+    if (outcome.ok) return outcome.value;
+    if (!outcome.retryable) throw outcome.error;
+    last = outcome.error;
+    if (attempt < options.retries) {
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, options.retryDelayMs * 2 ** attempt));
+    }
+  }
+  throw last ?? new Error(`Request failed: ${url}`);
+}
+
 /**
  * Fetch the snapshot, then every file it lists (optionally one table or one
  * year). Returns what was downloaded, what was reused, and the snapshot — the
@@ -241,22 +335,28 @@ export async function downloadSecOwnershipDataset(
     table,
     year,
     revision = DEFAULT_REVISION,
-    fetcher = (url: string) => fetch(url) as unknown as Promise<DownloadResponse>,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    retries = DEFAULT_RETRIES,
+    retryDelayMs = DEFAULT_RETRY_DELAY_MS,
+    fetcher = (url: string, init?: { signal?: AbortSignal }) =>
+      fetch(url, init?.signal ? { signal: init.signal } : undefined) as unknown as Promise<DownloadResponse>,
     onSnapshot,
     onPlan,
     onProgress,
   } = options;
   const dataset = PUBLIC_SEC_OWNERSHIP_DATASET;
   const root = resolve(destination);
+  const requestOptions = { fetcher, timeoutMs, retries, retryDelayMs };
 
-  const snapshotResponse = await fetcher(datasetUrl(dataset, revision, "snapshot.json"));
-  if (!snapshotResponse.ok) {
-    throw new Error(
-      `snapshot.json: HTTP ${snapshotResponse.status} ${snapshotResponse.statusText}. ` +
-        `The dataset may not be published yet — build your own lake with sec-backfill instead.`
-    );
-  }
-  const snapshot = parseSecOwnershipDatasetSnapshot(JSON.parse(await snapshotResponse.text()));
+  const snapshotText = await downloadWithRetry(
+    datasetUrl(dataset, revision, "snapshot.json"),
+    (status, statusText) =>
+      `snapshot.json: HTTP ${status} ${statusText}. ` +
+      `The dataset may not be published yet — build your own lake with sec-backfill instead.`,
+    (response) => response.text(),
+    requestOptions,
+  );
+  const snapshot = parseSecOwnershipDatasetSnapshot(JSON.parse(snapshotText));
   await onSnapshot?.(snapshot);
 
   const wanted: DatasetFile[] = selectDatasetFiles(snapshot, { table, year }).map(
@@ -305,11 +405,12 @@ export async function downloadSecOwnershipDataset(
       // Absent or unreadable: download it below.
     }
 
-    const response = await fetcher(datasetUrl(dataset, revision, file.publicPath));
-    if (!response.ok) {
-      throw new Error(`${file.publicPath}: HTTP ${response.status} ${response.statusText}`);
-    }
-    const body = Buffer.from(await response.arrayBuffer());
+    const body = await downloadWithRetry(
+      datasetUrl(dataset, revision, file.publicPath),
+      (status, statusText) => `${file.publicPath}: HTTP ${status} ${statusText}`,
+      async (response) => Buffer.from(await response.arrayBuffer()),
+      requestOptions,
+    );
     const digest = createHash("sha256").update(body).digest("hex");
     if (digest !== file.sha256) {
       throw new Error(`${file.publicPath}: sha256 ${digest} does not match the snapshot's ${file.sha256}`);
