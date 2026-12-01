@@ -41,6 +41,13 @@ export function endOfDayNewYork(isoCalendarDate: string): Date {
   return day.endOf("day").toDate();
 }
 
+/** ISO calendar date (YYYY-MM-DD) of an instant in New York. */
+export function calendarDayNewYork(value: Date): string {
+  const day = moment.tz(value, NEW_YORK);
+  if (!day.isValid()) throw new Error(`Invalid date: "${String(value)}"`);
+  return day.format("YYYY-MM-DD");
+}
+
 /**
  * EDGAR's `<ACCEPTANCE-DATETIME>` header (YYYYMMDDHHmmss) is New York clock time.
  * Verified 2026-09-14: accession 0001610717-26-000414 carries 20260911164739 in its

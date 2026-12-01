@@ -12,8 +12,9 @@
  * the package does not declare has no type, so each value keeps the type it
  * was bound with.
  */
+import { randomUUID } from "node:crypto";
 import { mkdir, rename, stat, unlink } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 import { THIRTEEN_F_FILINGS_COLUMNS, THIRTEEN_F_HOLDINGS_COLUMNS } from "../lake/holdingsTables";
 import { INSIDER_FILINGS_COLUMNS, INSIDER_TRANSACTIONS_COLUMNS } from "../lake/insiderLakeTables";
@@ -160,15 +161,31 @@ async function defaultReadParquetFile(path: string): Promise<readonly Record<str
   return (await parquetReadObjects({ file, compressors })) as Record<string, unknown>[];
 }
 
+function resolveInsideDirectory(rootDirectory: string, relativePath: string): string {
+  if (!relativePath || relativePath.includes("\\") || relativePath.includes("\0")) {
+    throw new Error(`${relativePath} resolves outside ${rootDirectory}`);
+  }
+  const target = resolve(rootDirectory, relativePath);
+  const rel = relative(rootDirectory, target);
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error(`${relativePath} resolves outside ${rootDirectory}`);
+  }
+  return target;
+}
+
+async function unlinkIfPresent(path: string): Promise<void> {
+  await unlink(path).catch((error: unknown) => {
+    const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+    if (code !== "ENOENT") throw error;
+  });
+}
+
+async function removeSqliteSidecars(path: string): Promise<void> {
+  await Promise.all([unlinkIfPresent(`${path}-shm`), unlinkIfPresent(`${path}-wal`)]);
+}
+
 async function removeSqliteFiles(path: string): Promise<void> {
-  await Promise.all(
-    [path, `${path}-shm`, `${path}-wal`].map((candidate) =>
-      unlink(candidate).catch((error: unknown) => {
-        const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
-        if (code !== "ENOENT") throw error;
-      })
-    )
-  );
+  await Promise.all([unlinkIfPresent(path), removeSqliteSidecars(path)]);
 }
 
 export async function materializeSecOwnershipSqlite(
@@ -180,66 +197,80 @@ export async function materializeSecOwnershipSqlite(
   const readParquet = options.readParquetFile ?? defaultReadParquetFile;
 
   await mkdir(dirname(database), { recursive: true });
-  // Built beside the target and renamed at the end, so an interrupted run never
-  // leaves a half-populated database that looks complete.
-  const building = `${database}.building`;
+  // Built beside the target with a unique temp name and renamed at the end, so
+  // concurrent or interrupted runs never collide or leave a half-populated DB.
+  const building = `${database}.building-${process.pid}-${randomUUID()}`;
   await removeSqliteFiles(building);
 
-  const db = new DatabaseSync(building);
   const written: Array<{ table: SecOwnershipTable; rows: number }> = [];
   try {
-    db.exec("PRAGMA journal_mode = WAL");
-    db.exec("PRAGMA synchronous = OFF");
+    const db = new DatabaseSync(building);
+    let finalized = false;
+    try {
+      db.exec("PRAGMA journal_mode = WAL");
+      db.exec("PRAGMA synchronous = OFF");
 
-    const selected = selectDatasetFiles(options.snapshot, options.selection ?? {});
-    const byTable = new Map<SecOwnershipTable, DatasetFile[]>();
-    for (const entry of selected) {
-      const bucket = byTable.get(entry.table) ?? [];
-      bucket.push(entry.file);
-      byTable.set(entry.table, bucket);
-    }
-
-    for (const [table, files] of byTable) {
-      if (files.length === 0) continue;
-
-      let columns: string[] = [];
-      let lakeTypes: Array<string | undefined> = [];
-      let insert: ReturnType<typeof db.prepare> | null = null;
-      let rows = 0;
-
-      for (const file of files) {
-        const parquetRows = await readParquet(resolve(datasetDirectory, file.publicPath));
-        const first = parquetRows[0];
-        if (!first) continue;
-
-        // Every row of one Parquet file has the same keys; a later year may add one.
-        const added = Object.keys(first).filter((key) => !columns.includes(key));
-        if (!insert) {
-          columns = [...new Set([...DECLARED_COLUMNS[table], ...added])];
-          db.exec(`CREATE TABLE IF NOT EXISTS ${quote(table)} (${columns.map((c) => columnDefinition(table, c)).join(", ")})`);
-        } else {
-          for (const column of added) db.exec(`ALTER TABLE ${quote(table)} ADD COLUMN ${columnDefinition(table, column)}`);
-          columns.push(...added);
-        }
-        if (!insert || added.length > 0) {
-          lakeTypes = columns.map((column) => lakeTypeOf(table, column));
-          insert = db.prepare(
-            `INSERT INTO ${quote(table)} (${columns.map(quote).join(", ")}) ` +
-              `VALUES (${columns.map(() => "?").join(", ")})`
-          );
-        }
-
-        db.exec("BEGIN");
-        for (const row of parquetRows) {
-          const stored = storedRow(table, row);
-          insert.run(...columns.map((column, index) => bindable(stored[column], lakeTypes[index])));
-        }
-        db.exec("COMMIT");
-        rows += parquetRows.length;
-        options.onProgress?.(`${table}: ${rows.toLocaleString("en-US")} rows`);
+      const selected = selectDatasetFiles(options.snapshot, options.selection ?? {});
+      const byTable = new Map<SecOwnershipTable, DatasetFile[]>();
+      for (const entry of selected) {
+        const bucket = byTable.get(entry.table) ?? [];
+        bucket.push(entry.file);
+        byTable.set(entry.table, bucket);
       }
 
-      if (insert) {
+      for (const [table, files] of byTable) {
+        if (files.length === 0) continue;
+
+        const columns = [...DECLARED_COLUMNS[table]];
+        db.exec(
+          `CREATE TABLE IF NOT EXISTS ${quote(table)} (${columns.map((c) => columnDefinition(table, c)).join(", ")})`
+        );
+        let lakeTypes = columns.map((column) => lakeTypeOf(table, column));
+        let insert: ReturnType<typeof db.prepare> | null = null;
+        let rows = 0;
+
+        for (const file of files) {
+          const parquetPath = resolveInsideDirectory(datasetDirectory, file.publicPath);
+          const parquetRows = await readParquet(parquetPath);
+          const first = parquetRows[0];
+          if (!first) continue;
+
+          // Every row of one Parquet file has the same keys; a later year may add one.
+          const added = Object.keys(first).filter((key) => !columns.includes(key));
+          if (added.length > 0) {
+            for (const column of added) {
+              db.exec(`ALTER TABLE ${quote(table)} ADD COLUMN ${columnDefinition(table, column)}`);
+            }
+            columns.push(...added);
+            lakeTypes = columns.map((column) => lakeTypeOf(table, column));
+            insert = null;
+          }
+          if (!insert) {
+            insert = db.prepare(
+              `INSERT INTO ${quote(table)} (${columns.map(quote).join(", ")}) ` +
+                `VALUES (${columns.map(() => "?").join(", ")})`
+            );
+          }
+
+          db.exec("BEGIN");
+          try {
+            for (const row of parquetRows) {
+              const stored = storedRow(table, row);
+              insert.run(...columns.map((column, index) => bindable(stored[column], lakeTypes[index])));
+            }
+            db.exec("COMMIT");
+          } catch (error) {
+            try {
+              db.exec("ROLLBACK");
+            } catch {
+              // No active transaction left to roll back.
+            }
+            throw error;
+          }
+          rows += parquetRows.length;
+          options.onProgress?.(`${table}: ${rows.toLocaleString("en-US")} rows`);
+        }
+
         // The indexes every question starts from: who filed, about which issuer,
         // and what was knowable by a date.
         if (columns.includes("availableAt")) {
@@ -256,21 +287,39 @@ export async function materializeSecOwnershipSqlite(
         }
         written.push({ table, rows });
       }
+
+      db.exec(
+        "CREATE TABLE IF NOT EXISTS dataset_snapshot (dataset TEXT NOT NULL, generated_at TEXT NOT NULL, schema_version INTEGER NOT NULL)"
+      );
+      db.prepare("INSERT INTO dataset_snapshot (dataset, generated_at, schema_version) VALUES (?, ?, ?)").run(
+        options.snapshot.dataset,
+        options.snapshot.generatedAt,
+        options.snapshot.schemaVersion
+      );
+
+      // Flush WAL pages into the main file and leave WAL mode so the renamed
+      // database is self-contained without needing `-wal`/`-shm` sidecars.
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      db.exec("PRAGMA journal_mode = DELETE");
+      finalized = true;
+    } finally {
+      if (!finalized) {
+        try {
+          db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+          db.exec("PRAGMA journal_mode = DELETE");
+        } catch {
+          // Best-effort cleanup on an already-failing build.
+        }
+      }
+      db.close();
     }
 
-    db.exec(
-      "CREATE TABLE IF NOT EXISTS dataset_snapshot (dataset TEXT NOT NULL, generated_at TEXT NOT NULL, schema_version INTEGER NOT NULL)"
-    );
-    db.prepare("INSERT INTO dataset_snapshot (dataset, generated_at, schema_version) VALUES (?, ?, ?)").run(
-      options.snapshot.dataset,
-      options.snapshot.generatedAt,
-      options.snapshot.schemaVersion
-    );
-  } finally {
-    db.close();
+    await removeSqliteSidecars(building);
+    await removeSqliteFiles(database);
+    await rename(building, database);
+    return { database, tables: written, bytes: (await stat(database)).size };
+  } catch (error) {
+    await removeSqliteFiles(building).catch(() => undefined);
+    throw error;
   }
-
-  await removeSqliteFiles(database);
-  await rename(building, database);
-  return { database, tables: written, bytes: (await stat(database)).size };
 }

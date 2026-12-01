@@ -1,3 +1,4 @@
+import { calendarDayNewYork } from "../utils/disclosureDates";
 import type { ThirteenFDatasetRows, ThirteenFHoldingRow } from "./infoTable";
 
 /**
@@ -27,8 +28,15 @@ export interface TickerResolutionReport {
   outsideEverySpan: number;
 }
 
-function isoDay(value: Date): string {
-  return value.toISOString().slice(0, 10);
+/**
+ * Resolve the America/New_York calendar day for a holding's `availableAt`.
+ *
+ * 13F `availableAt` is `endOfDayNewYork(filingDate)` — 03:59:59.999Z (EDT) or
+ * 04:59:59.999Z (EST) on `filingDate + 1` in UTC — so slicing UTC ISO date
+ * shifts every 13F holding forward by one calendar day.
+ */
+function resolutionDay(value: Date): string {
+  return calendarDayNewYork(value);
 }
 
 function covers(span: TickerSpan, day: string): boolean {
@@ -81,7 +89,7 @@ export function resolveHoldingTickers(
   for (const holding of rows.holdings as ThirteenFHoldingRow[]) {
     const cusip = holding.cusip.trim().toUpperCase();
     const list = byCusip.get(cusip);
-    const match = list?.find((span) => covers(span, isoDay(holding.availableAt)));
+    const match = list?.find((span) => covers(span, resolutionDay(holding.availableAt)));
     if (match) {
       holding.resolvedTicker = match.ticker;
       report.resolved += 1;
