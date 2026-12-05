@@ -279,4 +279,43 @@ describe("form4Xml", () => {
     expect(parsed.filings).toHaveLength(1);
     expect(parsed.transactions).toHaveLength(3);
   });
+
+  it("locates <ownershipDocument> inside <XML> even when a preceding header or comment mentions <ownershipDocument", () => {
+    const withPrecedingOpenTagInComment = ANTERIX_4A.replace(
+      "<XML>",
+      "<!-- note mentioning <ownershipDocument> before the real XML -->\n<XML>",
+    );
+    const parsedFromComment = parseEdgarOwnershipSubmission(withPrecedingOpenTagInComment, "raw");
+    expect(parsedFromComment.filings).toHaveLength(1);
+    expect(parsedFromComment.filings[0]?.issuerTicker).toBe("ATEX");
+    expect(parsedFromComment.transactions).toHaveLength(3);
+
+    const withPrecedingOpenTagInHeader = ANTERIX_4A.replace(
+      "</SEC-HEADER>",
+      "COMPANY COMMENT:\tSee <ownershipDocument format\n</SEC-HEADER>",
+    );
+    const parsedFromHeader = parseEdgarOwnershipSubmission(withPrecedingOpenTagInHeader, "raw");
+    expect(parsedFromHeader.filings).toHaveLength(1);
+    expect(parsedFromHeader.filings[0]?.issuerTicker).toBe("ATEX");
+    expect(parsedFromHeader.transactions).toHaveLength(3);
+
+    // Multiple <XML> blocks: skip an earlier non-ownership XML exhibit.
+    const withEarlierXmlExhibit = ANTERIX_4A.replace(
+      "<DOCUMENT>",
+      "<DOCUMENT>\n<TYPE>EX-99\n<TEXT>\n<XML>\n<exhibit>See <ownershipDocumentExample/></exhibit>\n</XML>\n</TEXT>\n</DOCUMENT>\n<DOCUMENT>",
+    );
+    const parsedWithExhibit = parseEdgarOwnershipSubmission(withEarlierXmlExhibit, "raw");
+    expect(parsedWithExhibit.filings).toHaveLength(1);
+    expect(parsedWithExhibit.transactions).toHaveLength(3);
+  });
+
+  it("continues to parse direct raw XML input without an <XML> wrapper", () => {
+    const withoutXmlWrapper = ANTERIX_4A
+      .replace("<DOCUMENT>\n<TYPE>4/A\n<TEXT>\n<XML>\n", "")
+      .replace("\n</XML>\n</TEXT>\n</DOCUMENT>\n</SEC-DOCUMENT>", "");
+    const parsed = parseEdgarOwnershipSubmission(withoutXmlWrapper, "raw");
+    expect(parsed.filings).toHaveLength(1);
+    expect(parsed.filings[0]?.issuerTicker).toBe("ATEX");
+    expect(parsed.transactions).toHaveLength(3);
+  });
 });

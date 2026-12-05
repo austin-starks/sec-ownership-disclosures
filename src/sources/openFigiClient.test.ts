@@ -1,4 +1,4 @@
-import { OpenFigiClient } from "./openFigiClient";
+import { chunkCusips, OpenFigiClient } from "./openFigiClient";
 
 function okJsonResponse(body: unknown, status = 200) {
   return {
@@ -207,5 +207,48 @@ describe("OpenFigiClient", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("retries truncated or corrupted JSON body errors on HTTP 200 and succeeds", async () => {
+    let attempts = 0;
+    const client = new OpenFigiClient({
+      minRequestIntervalMs: 0,
+      retryDelayMs: 1,
+      fetcher: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => {
+              throw new SyntaxError("Unexpected end of JSON input");
+            },
+          };
+        }
+        if (attempts === 2) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => {
+              throw new TypeError("terminated");
+            },
+          };
+        }
+        return okJsonResponse([{ warning: "No identifier found." }]);
+      },
+    });
+
+    const results = await client.mapBatch(["037833100"]);
+    expect(attempts).toBe(3);
+    expect(results).toHaveLength(1);
+    expect(results[0]?.outcome).toBe("not_found");
+  });
+
+  it("rejects non-positive or non-integer chunkSize in chunkCusips instead of looping forever", () => {
+    expect(() => chunkCusips(["037833100"], 0)).toThrow(/positive integer/i);
+    expect(() => chunkCusips(["037833100"], -5)).toThrow(/positive integer/i);
+    expect(() => chunkCusips(["037833100"], 1.5)).toThrow(/positive integer/i);
+    expect(() => chunkCusips(["037833100"], Number.NaN)).toThrow(/positive integer/i);
+    expect(chunkCusips(["A", "B", "C"], 2)).toEqual([["A", "B"], ["C"]]);
   });
 });

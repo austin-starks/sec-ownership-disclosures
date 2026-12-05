@@ -39,6 +39,19 @@ describe("CLI options and public defaults", () => {
     expect(fsMode.tigrisBucket).toBe("");
   });
 
+  it("sec-backfill validates --batch-size and --max-passes as positive integers", () => {
+    const base = ["--dataset", "form345", "--store", "fs", "--user-agent", "ExampleApp (me@example.com)"];
+
+    for (const bad of ["0", "-1", "1.5", "abc", "Infinity", ""]) {
+      expect(() => parseBackfillOptions([...base, "--batch-size", bad], {})).toThrow(/--batch-size/);
+      expect(() => parseBackfillOptions([...base, "--max-passes", bad], {})).toThrow(/--max-passes/);
+    }
+
+    const valid = parseBackfillOptions([...base, "--batch-size", "4", "--max-passes", "10"], {});
+    expect(valid.batchSize).toBe(4);
+    expect(valid.maxPasses).toBe(10);
+  });
+
   it("sec-backfill applies --max-items after shard and receipt filtering so dry-run and --run agree", () => {
     const items = [
       { identity: "form345:2020q1" },

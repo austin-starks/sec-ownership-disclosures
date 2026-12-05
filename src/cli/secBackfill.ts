@@ -74,9 +74,22 @@ export function parseOptions(argv: string[], env: NodeJS.ProcessEnv = process.en
   if (store !== "tigris" && store !== "fs") throw new Error("--store must be tigris or fs");
 
   const maxItemsRaw = argValue(argv, "--max-items");
-  const maxItems = maxItemsRaw !== null ? Number(maxItemsRaw) : null;
+  const maxItems =
+    maxItemsRaw !== null ? (maxItemsRaw.trim() === "" ? Number.NaN : Number(maxItemsRaw)) : null;
   if (maxItems !== null && (!Number.isInteger(maxItems) || maxItems < 0)) {
     throw new Error(`--max-items must be a non-negative integer, got "${maxItemsRaw}"`);
+  }
+
+  const batchSizeRaw = argValue(argv, "--batch-size") ?? "1";
+  const batchSize = batchSizeRaw.trim() === "" ? Number.NaN : Number(batchSizeRaw);
+  if (!Number.isInteger(batchSize) || batchSize <= 0) {
+    throw new Error(`--batch-size must be a positive integer, got "${batchSizeRaw}"`);
+  }
+
+  const maxPassesRaw = argValue(argv, "--max-passes") ?? "100";
+  const maxPasses = maxPassesRaw.trim() === "" ? Number.NaN : Number(maxPassesRaw);
+  if (!Number.isInteger(maxPasses) || maxPasses <= 0) {
+    throw new Error(`--max-passes must be a positive integer, got "${maxPassesRaw}"`);
   }
 
   const userAgent = argValue(argv, "--user-agent")?.trim() || envValue(env, "SEC_USER_AGENT");
@@ -103,9 +116,9 @@ export function parseOptions(argv: string[], env: NodeJS.ProcessEnv = process.en
     to: argValue(argv, "--to"),
     discover: argv.includes("--discover"),
     shard: parseShard(argValue(argv, "--shard") ?? "0/1"),
-    batchSize: Number(argValue(argv, "--batch-size") ?? "1"),
+    batchSize,
     maxItems,
-    maxPasses: Number(argValue(argv, "--max-passes") ?? "100"),
+    maxPasses,
     run: argv.includes("--run"),
     store,
     fsRoot: argValue(argv, "--fs-root") ?? "/tmp/sec-backfill",

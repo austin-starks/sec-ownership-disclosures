@@ -13,16 +13,24 @@ describe("edgarDailyFormIndexUrl", () => {
     );
   });
 
-  it("rejects a non-date", () => {
+  it("rejects a non-date and invalid calendar dates", () => {
     expect(() => edgarDailyFormIndexUrl("20260911")).toThrow("YYYY-MM-DD");
+    expect(() => edgarDailyFormIndexUrl("2025-13-45")).toThrow(/valid calendar date/);
+    expect(() => edgarDailyFormIndexUrl("2025-00-10")).toThrow(/valid calendar date/);
+    expect(() => edgarDailyFormIndexUrl("2025-02-29")).toThrow(/valid calendar date/);
+    expect(() => edgarDailyFormIndexUrl("2025-04-31")).toThrow(/valid calendar date/);
+    expect(edgarDailyFormIndexUrl("2024-02-29")).toBe(
+      "https://www.sec.gov/Archives/edgar/daily-index/2024/QTR1/form.20240229.idx",
+    );
   });
 });
 
 describe("isWeekendEdgarIndexDate", () => {
-  it("skips Saturday and Sunday before HTTP", () => {
+  it("skips Saturday and Sunday before HTTP and rejects invalid calendar dates", () => {
     expect(isWeekendEdgarIndexDate("2026-09-19")).toBe(true);
     expect(isWeekendEdgarIndexDate("2026-09-20")).toBe(true);
     expect(isWeekendEdgarIndexDate("2026-09-22")).toBe(false);
+    expect(() => isWeekendEdgarIndexDate("2025-13-45")).toThrow(/valid calendar date/);
   });
 });
 
@@ -32,11 +40,15 @@ describe("edgarArchiveUrl", () => {
     expect(edgarArchiveUrl("edgar/data/1/2.txt")).toBe("https://www.sec.gov/Archives/edgar/data/1/2.txt");
   });
 
-  it("rejects path traversal segments, encoded dot segments, and backslashes", () => {
+  it("rejects path traversal segments, encoded dot segments, backslashes, and query/hash fragments", () => {
     expect(() => edgarArchiveUrl("../files/secret.txt")).toThrow(/Invalid EDGAR archive path/);
     expect(() => edgarArchiveUrl("edgar/../../secret.txt")).toThrow(/Invalid EDGAR archive path/);
     expect(() => edgarArchiveUrl("edgar/%2e%2e/secret.txt")).toThrow(/Invalid EDGAR archive path/);
     expect(() => edgarArchiveUrl("edgar\\data\\1\\2.txt")).toThrow(/Invalid EDGAR archive path/);
+    expect(() => edgarArchiveUrl("edgar/data/1/2.txt?foo=bar")).toThrow(/Invalid EDGAR archive path/);
+    expect(() => edgarArchiveUrl("edgar/data/1/2.txt#section")).toThrow(/Invalid EDGAR archive path/);
+    expect(() => edgarArchiveUrl("edgar/data/1/2.txt%3Ffoo=bar")).toThrow(/Invalid EDGAR archive path/);
+    expect(() => edgarArchiveUrl("edgar/data/1/2.txt%23section")).toThrow(/Invalid EDGAR archive path/);
     expect(() => edgarArchiveUrl("")).toThrow(/Invalid EDGAR archive path/);
   });
 });

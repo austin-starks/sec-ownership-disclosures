@@ -31,8 +31,58 @@ import type {
  */
 export const SEC_ACCEPTANCE_AVAILABILITY_SOURCE = "sec_acceptance_datetime";
 
-const DOCUMENT_OPEN = "<ownershipDocument";
+const DOCUMENT_OPEN_PATTERN = /<ownershipDocument(?=[\s>])/;
 const DOCUMENT_CLOSE = "</ownershipDocument>";
+
+function sliceOwnershipDocument(text: string): string | null {
+  let cursor = 0;
+  let start = -1;
+  while (cursor < text.length) {
+    const commentStart = text.indexOf("<!--", cursor);
+    const searchEnd = commentStart >= 0 ? commentStart : text.length;
+    const match = DOCUMENT_OPEN_PATTERN.exec(text.slice(cursor, searchEnd));
+    if (match) {
+      start = cursor + match.index;
+      break;
+    }
+    if (commentStart < 0) break;
+    const commentEnd = text.indexOf("-->", commentStart + 4);
+    if (commentEnd < 0) break;
+    cursor = commentEnd + 3;
+  }
+  if (start < 0) return null;
+
+  let closeCursor = start + "<ownershipDocument".length;
+  while (closeCursor < text.length) {
+    const commentStart = text.indexOf("<!--", closeCursor);
+    const closeIdx = text.indexOf(DOCUMENT_CLOSE, closeCursor);
+    if (closeIdx < 0) return null;
+    if (commentStart >= 0 && commentStart < closeIdx) {
+      const commentEnd = text.indexOf("-->", commentStart + 4);
+      if (commentEnd < 0) return null;
+      closeCursor = commentEnd + 3;
+      continue;
+    }
+    return text.slice(start, closeIdx + DOCUMENT_CLOSE.length);
+  }
+  return null;
+}
+
+function extractOwnershipDocumentXml(submission: string): string | null {
+  // Prefer <XML>...</XML> blocks when present so preceding headers, comments,
+  // or non-XML documents mentioning <ownershipDocument cannot hijack parsing.
+  for (const match of submission.matchAll(/<XML>([\s\S]*?)<\/XML>/gi)) {
+    const inner = match[1];
+    if (inner === undefined) continue;
+    const sliced = sliceOwnershipDocument(inner);
+    if (sliced !== null) return sliced;
+  }
+
+  // Fallback for direct raw XML submissions without an <XML> wrapper.
+  const headerEnd = /<\/SEC-HEADER>/i.exec(submission);
+  const body = headerEnd ? submission.slice(headerEnd.index + headerEnd[0].length) : submission;
+  return sliceOwnershipDocument(body);
+}
 
 function headerField(submission: string, pattern: RegExp, label: string): string {
   const match = pattern.exec(submission);
@@ -92,10 +142,9 @@ export function parseEdgarOwnershipSubmission(
     headerField(submission, /^FILED AS OF DATE:\s*(\d{8})/m, "FILED AS OF DATE"),
     `${accession} FILED AS OF DATE`
   );
-  const start = submission.indexOf(DOCUMENT_OPEN);
-  const end = start < 0 ? -1 : submission.indexOf(DOCUMENT_CLOSE, start);
-  if (start < 0 || end < start) throw new Error(`EDGAR submission ${accession} has no ownershipDocument`);
-  const $ = load(submission.slice(start, end + DOCUMENT_CLOSE.length), { xmlMode: true });
+  const ownershipXml = extractOwnershipDocumentXml(submission);
+  if (ownershipXml === null) throw new Error(`EDGAR submission ${accession} has no ownershipDocument`);
+  const $ = load(ownershipXml, { xmlMode: true });
   const document = $("ownershipDocument").first();
 
   const formType = childText(document, ["documentType"]);

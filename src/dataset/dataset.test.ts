@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, readdir, readFile, writeFile, mkdir } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, stat, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
@@ -456,6 +456,86 @@ describe("downloadSecOwnershipDataset", () => {
     const dataEntries = await readdir(join(destination, "data/insider_transactions"));
     expect(dataEntries).toEqual(["2024.parquet"]);
   });
+
+  it("validates retries as a non-negative integer", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "sec-dataset-bad-retries-"));
+    const body = Buffer.from("parquet-bytes");
+    const snapshot = snapshotFor(body);
+
+    for (const badRetries of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(
+        downloadSecOwnershipDataset({
+          destination,
+          retries: badRetries,
+          fetcher: fetcherFor(snapshot, body),
+        }),
+      ).rejects.toThrow(/retries/i);
+    }
+  });
+
+  it("verifies snapshot.dataset matches PUBLIC_SEC_OWNERSHIP_DATASET", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "sec-dataset-wrong-name-"));
+    const body = Buffer.from("parquet-bytes");
+    const wrongDatasetSnapshot = {
+      ...snapshotFor(body),
+      dataset: "someone-else/other-dataset",
+    };
+
+    await expect(
+      downloadSecOwnershipDataset({
+        destination,
+        fetcher: fetcherFor(wrongDatasetSnapshot, body),
+      }),
+    ).rejects.toThrow(/dataset/i);
+  });
+
+  it("caps retry backoff delay with jitter even at high retry counts", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "sec-dataset-backoff-cap-"));
+    const body = Buffer.from("parquet-bytes");
+    const snapshot = snapshotFor(body);
+    const delays: number[] = [];
+    const originalSetTimeout = globalThis.setTimeout;
+    const setTimeoutSpy = jest
+      .spyOn(globalThis, "setTimeout")
+      .mockImplementation(((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+        if (typeof ms === "number" && ms > 0 && ms < 120_000) {
+          delays.push(ms);
+          return originalSetTimeout(fn, 0, ...args);
+        }
+        return originalSetTimeout(fn, ms, ...args);
+      }) as typeof setTimeout);
+
+    try {
+      let attempts = 0;
+      await downloadSecOwnershipDataset({
+        destination,
+        retries: 10,
+        retryDelayMs: 1_000,
+        fetcher: async (url) => {
+          if (url.endsWith("snapshot.json")) {
+            attempts += 1;
+            if (attempts <= 8) {
+              return {
+                ok: false,
+                status: 503,
+                statusText: "Busy",
+                text: async () => "busy",
+                arrayBuffer: async () => new ArrayBuffer(0),
+              };
+            }
+          }
+          return fetcherFor(snapshot, body)(url);
+        },
+      });
+    } finally {
+      setTimeoutSpy.mockRestore();
+    }
+
+    expect(delays).toHaveLength(8);
+    // Exponential delay 1000 * 2^7 = 128_000 would far exceed the 30_000 cap if uncapped.
+    expect(Math.max(...delays)).toBeLessThanOrEqual(30_000);
+    expect(Math.max(...delays)).toBeGreaterThanOrEqual(15_000);
+  });
 });
 
 describe("materializeSecOwnershipSqlite", () => {
@@ -905,20 +985,193 @@ describe("a filtered download and the database built from it", () => {
     }
   });
 
-  it("removes stale target -wal/-shm sidecars and checkpoints the built DB cleanly", async () => {
-    const datasetDirectory = await mkdtemp(join(tmpdir(), "sec-sqlite-wal-"));
+  it("refreshes an existing WAL database in place without unlinking it or breaking concurrent WAL readers", async () => {
+    const datasetDirectory = await mkdtemp(join(tmpdir(), "sec-sqlite-live-wal-"));
     const databasePath = join(datasetDirectory, "out.db");
-    await writeFile(`${databasePath}-wal`, "stale-wal");
-    await writeFile(`${databasePath}-shm`, "stale-shm");
+    const snapshot = snapshotFor(Buffer.from("stub")) as never;
 
     await materializeSecOwnershipSqlite({
       datasetDirectory,
       databasePath,
-      snapshot: snapshotFor(Buffer.from("stub")) as never,
+      snapshot,
+      readParquetFile: async () => TRANSACTIONS,
+    });
+    const inodeBefore = (await stat(databasePath)).ino;
+
+    const { DatabaseSync } = await import("node:sqlite");
+    const writer = new DatabaseSync(databasePath);
+    const reader = new DatabaseSync(databasePath);
+    try {
+      writer.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA wal_autocheckpoint = 0;
+        CREATE TABLE user_notes(value INTEGER);
+        INSERT INTO user_notes VALUES (42);
+      `);
+      // Open a WAL read transaction before the refresh runs.
+      reader.exec("BEGIN");
+      const beforeRefresh = reader
+        .prepare("SELECT accession, shares FROM insider_transactions ORDER BY accession")
+        .all();
+      expect(beforeRefresh).toHaveLength(2);
+      expect(beforeRefresh[0]).toMatchObject({ accession: "0001", shares: 1000 });
+
+      const updatedTransactions = [
+        {
+          accession: "0009",
+          rowKind: "nonderiv",
+          rowSk: "1",
+          issuerCik: "320193",
+          issuerTicker: "AAPL",
+          availableAt: "2024-05-01T21:00:00.000Z",
+          transactionCode: "P",
+          shares: 2500,
+        },
+      ];
+
+      await materializeSecOwnershipSqlite({
+        datasetDirectory,
+        databasePath,
+        snapshot,
+        readParquetFile: async () => updatedTransactions,
+      });
+
+      // Live DB file must never be unlinked/replaced with a new inode.
+      const inodeAfter = (await stat(databasePath)).ino;
+      expect(inodeAfter).toBe(inodeBefore);
+
+      // The open WAL reader still sees its consistent pre-refresh snapshot without ENOENT.
+      const duringTx = reader
+        .prepare("SELECT accession, shares FROM insider_transactions ORDER BY accession")
+        .all();
+      expect(duringTx).toHaveLength(2);
+      expect(duringTx[0]).toMatchObject({ accession: "0001", shares: 1000 });
+      reader.exec("COMMIT");
+
+      // After committing its read snapshot, the same open reader sees the refreshed data.
+      const afterTx = reader
+        .prepare("SELECT accession, shares FROM insider_transactions ORDER BY accession")
+        .all();
+      expect(afterTx).toHaveLength(1);
+      expect(afterTx[0]).toMatchObject({ accession: "0009", shares: 2500 });
+
+      // Existing open writer retains its table and can keep writing on the same inode.
+      writer.exec("INSERT INTO user_notes VALUES (43)");
+      const fresh = new DatabaseSync(databasePath, { readOnly: true });
+      try {
+        expect(fresh.prepare("SELECT value FROM user_notes ORDER BY value").all()).toEqual([
+          { value: 42 },
+          { value: 43 },
+        ]);
+        expect(fresh.prepare("PRAGMA integrity_check").get()).toMatchObject({ integrity_check: "ok" });
+      } finally {
+        fresh.close();
+      }
+    } finally {
+      reader.close();
+      writer.close();
+    }
+  });
+
+  it("preserves an existing database and uncommitted writer when publication hits a busy lock", async () => {
+    const datasetDirectory = await mkdtemp(join(tmpdir(), "sec-sqlite-busy-"));
+    const databasePath = join(datasetDirectory, "out.db");
+    const snapshot = snapshotFor(Buffer.from("stub")) as never;
+
+    await materializeSecOwnershipSqlite({
+      datasetDirectory,
+      databasePath,
+      snapshot,
       readParquetFile: async () => TRANSACTIONS,
     });
 
-    const entries = await readdir(datasetDirectory);
-    expect(entries).toEqual(["out.db"]);
+    const { DatabaseSync } = await import("node:sqlite");
+    const writer = new DatabaseSync(databasePath);
+    try {
+      writer.exec(
+        "PRAGMA journal_mode = WAL; BEGIN IMMEDIATE; UPDATE insider_transactions SET issuerTicker = 'LOCKED' WHERE accession = '0001';",
+      );
+      await expect(
+        materializeSecOwnershipSqlite({
+          datasetDirectory,
+          databasePath,
+          snapshot,
+          busyTimeoutMs: 50,
+          readParquetFile: async () => TRANSACTIONS,
+        }),
+      ).rejects.toThrow(/locked|busy/i);
+      writer.exec("COMMIT");
+
+      const fresh = new DatabaseSync(databasePath, { readOnly: true });
+      try {
+        expect(
+          fresh.prepare("SELECT issuerTicker FROM insider_transactions WHERE accession = '0001'").get(),
+        ).toMatchObject({ issuerTicker: "LOCKED" });
+      } finally {
+        fresh.close();
+      }
+    } finally {
+      writer.close();
+    }
+  });
+
+  it("preserves orphaned recovery files and corrupt destination files without clobbering them", async () => {
+    const datasetDirectory = await mkdtemp(join(tmpdir(), "sec-sqlite-recovery-"));
+    const databasePath = join(datasetDirectory, "out.db");
+    const snapshot = snapshotFor(Buffer.from("stub")) as never;
+
+    await writeFile(`${databasePath}-wal`, "journal requiring recovery");
+    await expect(
+      materializeSecOwnershipSqlite({
+        datasetDirectory,
+        databasePath,
+        snapshot,
+        readParquetFile: async () => TRANSACTIONS,
+      }),
+    ).rejects.toThrow(/recovery files/);
+    expect(await readFile(`${databasePath}-wal`, "utf8")).toBe("journal requiring recovery");
+
+    await writeFile(databasePath, "not a sqlite database");
+    await expect(
+      materializeSecOwnershipSqlite({
+        datasetDirectory,
+        databasePath,
+        snapshot,
+        readParquetFile: async () => TRANSACTIONS,
+      }),
+    ).rejects.toThrow(/not a database/);
+    expect(await readFile(databasePath, "utf8")).toBe("not a sqlite database");
+  });
+
+  it("rejects NaN and ±Infinity values cleanly in bindable() without touching an existing DB", async () => {
+    const datasetDirectory = await mkdtemp(join(tmpdir(), "sec-sqlite-nonfinite-"));
+    const databasePath = join(datasetDirectory, "out.db");
+    const snapshot = snapshotFor(Buffer.from("stub")) as never;
+
+    await materializeSecOwnershipSqlite({
+      datasetDirectory,
+      databasePath,
+      snapshot,
+      readParquetFile: async () => TRANSACTIONS,
+    });
+
+    for (const badValue of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      await expect(
+        materializeSecOwnershipSqlite({
+          datasetDirectory,
+          databasePath,
+          snapshot,
+          readParquetFile: async () => [{ ...TRANSACTIONS[0]!, shares: badValue }],
+        }),
+      ).rejects.toThrow(/non-finite/i);
+    }
+
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(databasePath, { readOnly: true });
+    try {
+      expect(db.prepare("SELECT COUNT(*) AS n FROM insider_transactions").get()).toMatchObject({ n: 2 });
+    } finally {
+      db.close();
+    }
   });
 });

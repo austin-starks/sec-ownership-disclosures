@@ -114,6 +114,7 @@ interface OpenFigiResult {
 interface FigiResponse {
   ok: boolean;
   status: number;
+  body?: { cancel?: () => Promise<unknown> } | null;
   json(): Promise<unknown>;
 }
 
@@ -215,6 +216,7 @@ export class OpenFigiClient {
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
       await this.pace();
       let status: number | undefined;
+      let bodyReadFailed = false;
       try {
         const response = await this.fetcher(OPENFIGI_MAPPING_URL, {
           method: "POST",
@@ -222,8 +224,18 @@ export class OpenFigiClient {
           body: JSON.stringify(body),
         });
         status = response.status;
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const results = (await response.json()) as OpenFigiResult[];
+        if (!response.ok) {
+          await response.body?.cancel?.().catch(() => undefined);
+          throw new Error(`HTTP ${response.status}`);
+        }
+        let parsed: unknown;
+        try {
+          parsed = await response.json();
+        } catch (jsonError: unknown) {
+          bodyReadFailed = true;
+          throw jsonError;
+        }
+        const results = parsed as OpenFigiResult[];
         if (!Array.isArray(results) || results.length !== cusips.length) {
           throw new Error(`expected ${cusips.length} results, got ${Array.isArray(results) ? results.length : "non-array"}`);
         }
@@ -237,7 +249,7 @@ export class OpenFigiClient {
           this.nextRequestAt = Math.max(this.nextRequestAt, Date.now() + this.rateLimitBackoffMs);
           if (attempt < MAX_RETRIES) continue;
         }
-        if (attempt < MAX_RETRIES && (status === undefined || status >= 500)) {
+        if (attempt < MAX_RETRIES && (bodyReadFailed || status === undefined || status >= 500)) {
           await sleep(this.retryDelayMs * (attempt + 1));
           continue;
         }
@@ -325,6 +337,9 @@ export function openFigiJobsPerRequest(apiKey: string | undefined): number {
 }
 
 export function chunkCusips(cusips: readonly string[], size = OPENFIGI_MAX_JOBS_PER_REQUEST): string[][] {
+  if (!Number.isInteger(size) || size <= 0) {
+    throw new Error(`chunk size must be a positive integer, got ${size}`);
+  }
   const batches: string[][] = [];
   for (let index = 0; index < cusips.length; index += size) {
     batches.push([...cusips.slice(index, index + size)]);

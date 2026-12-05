@@ -22,10 +22,31 @@ const SYMBOL = /^[A-Z]{1,5}(?:[.\-/][A-Z0-9]{1,2})?$/;
  */
 const CLASS_SUFFIX = /^[A-Z]{1,5}[a-z]$/;
 
-/** Whole values that mean "this issuer has no ticker". */
-const PLACEHOLDERS = new Set(["NONE", "N/A", "NA", "N.A.", "NULL", "NIL", "NOT APPLICABLE", "NOT TRADED", "-", "--"]);
+/** Whole values or tokens that mean "this issuer has no ticker". */
+const PLACEHOLDERS = new Set([
+  "NONE",
+  "N/A",
+  "NA",
+  "N.A",
+  "N.A.",
+  "NULL",
+  "NIL",
+  "NOT APPLICABLE",
+  "NOT TRADED",
+  "NOT LISTED",
+  "NO TICKER",
+  "NO SYMBOL",
+  "NONE LISTED",
+  "UNLISTED",
+  "PRIVATE",
+  "-",
+  "--",
+]);
 
-/** `NYSE: KRC`, `ASX:LNW`, `NASDAQ:SVC` — the venue is not part of the symbol. */
+/** Leading words that indicate multi-word prose ("SEE FOOTNOTE 1", "NO DATA", "NOT YET") rather than a symbol list. */
+const MULTI_WORD_PROSE_PREFIXES = new Set(["SEE", "NO", "NOT", "NON"]);
+
+/** `NYSE: KRC`, `ASX:LNW`, `NASDAQ:SVC`, `NYSE: MTLp` — the venue is not part of the symbol. */
 function withoutVenue(value: string): string {
   const colon = value.lastIndexOf(":");
   return colon >= 0 ? value.slice(colon + 1) : value;
@@ -39,28 +60,58 @@ function splitSlashList(token: string): string[] {
   return parts;
 }
 
+function normalizeSymbolToken(raw: string): string | null {
+  if (CLASS_SUFFIX.test(raw)) return raw;
+  const upper = raw.toUpperCase();
+  if (PLACEHOLDERS.has(upper)) return null;
+  return SYMBOL.test(upper) ? upper : null;
+}
+
 export function resolveIssuerTicker(filed: string | null | undefined): string | null {
   if (!filed) return null;
   const trimmed = filed.trim();
-  if (CLASS_SUFFIX.test(trimmed)) return trimmed;
-  const cleaned = withoutVenue(
+  if (!trimmed) return null;
+
+  // Preserve original casing while stripping venue prefixes and wrapper punctuation so
+  // lowercase share-class suffixes (`NYSE: MTLp`, `MTLp, MTL`) survive before CLASS_SUFFIX checks.
+  const stripped = withoutVenue(
     trimmed
-      .toUpperCase()
       .replace(/["()[\]*]/g, " ")
       // `BF'B` uses an apostrophe as the class separator.
-      .replace(/([A-Z])'([A-Z])$/, "$1.$2")
+      .replace(/([A-Za-z])'([A-Za-z])(?=$|[\s,;/&])/g, "$1.$2")
       .replace(/'/g, "")
   ).trim();
-  if (!cleaned || PLACEHOLDERS.has(cleaned)) return null;
+  if (!stripped) return null;
 
-  const tokens = cleaned
-    .split(/\s*(?:,|;|&|\bAND\b|\s)\s*/)
+  const upperWhole = stripped.toUpperCase().replace(/\s+/g, " ");
+  if (PLACEHOLDERS.has(upperWhole)) return null;
+
+  const rawTokens = stripped
+    .split(/\s*[,;&]\s*|\s+\/\s+|\s+\bAND\b\s+|\s+/i)
     .filter(Boolean)
     .flatMap(splitSlashList);
-  // `N O G`: a symbol typed one letter at a time.
-  if (tokens.length > 1 && tokens.every((token) => /^[A-Z]$/.test(token))) {
-    const joined = tokens.join("");
-    return SYMBOL.test(joined) ? joined : null;
+  if (rawTokens.length === 0) return null;
+
+  // `N O G`: a symbol typed one letter at a time — still check PLACEHOLDERS after joining (`N O N E`, `N A`).
+  if (rawTokens.length > 1 && rawTokens.every((token) => /^[A-Za-z]$/.test(token))) {
+    const joined = rawTokens.join("").toUpperCase();
+    return SYMBOL.test(joined) && !PLACEHOLDERS.has(joined) ? joined : null;
   }
-  return tokens.find((token) => SYMBOL.test(token) && !PLACEHOLDERS.has(token)) ?? null;
+
+  if (rawTokens.length === 1) {
+    return normalizeSymbolToken(rawTokens[0]!);
+  }
+
+  // Reject multi-word non-ticker prose (`SEE FOOTNOTE 1`, `NO TICKER`, `NOT LISTED`, `SEE NOTE`, `NO DATA`):
+  // every entry in a genuine multi-symbol list must be a valid non-placeholder ticker, and whitespace-only
+  // prose lead words cannot be mistaken for a multi-class symbol pair.
+  const hasExplicitListDelimiter = /[,;&/]|\bAND\b/i.test(stripped);
+  const firstUpper = rawTokens[0]!.toUpperCase();
+  if (!hasExplicitListDelimiter && MULTI_WORD_PROSE_PREFIXES.has(firstUpper)) {
+    return null;
+  }
+
+  const normalized = rawTokens.map(normalizeSymbolToken);
+  if (normalized.some((token) => token === null)) return null;
+  return normalized[0] ?? null;
 }

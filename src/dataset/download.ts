@@ -17,6 +17,7 @@ const DEFAULT_REVISION = "main";
 const DEFAULT_TIMEOUT_MS = 120_000;
 const DEFAULT_RETRIES = 3;
 const DEFAULT_RETRY_DELAY_MS = 500;
+const MAX_RETRY_DELAY_MS = 30_000;
 /** Floor throughput assumed only when a mock/custom response lacks a readable stream. */
 const FALLBACK_MIN_BYTES_PER_SECOND = 512 * 1024;
 
@@ -417,6 +418,14 @@ async function attemptDownload<T>(
   }
 }
 
+function computeBackoffDelayMs(baseDelayMs: number, attempt: number): number {
+  if (baseDelayMs <= 0) return 0;
+  const capped = Math.min(MAX_RETRY_DELAY_MS, baseDelayMs * 2 ** attempt);
+  const floor = Math.floor(capped * 0.75);
+  const span = Math.max(1, capped - floor);
+  return floor + Math.floor(Math.random() * span);
+}
+
 async function downloadWithRetry<T>(
   url: string,
   formatHttpError: (status: number, statusText: string) => string,
@@ -432,6 +441,9 @@ async function downloadWithRetry<T>(
   },
   expectedBytes?: number,
 ): Promise<T> {
+  if (!Number.isInteger(options.retries) || options.retries < 0) {
+    throw new Error(`retries must be a non-negative integer, got ${options.retries}`);
+  }
   let last: Error | null = null;
   for (let attempt = 0; attempt <= options.retries; attempt += 1) {
     const outcome = await attemptDownload(
@@ -446,7 +458,8 @@ async function downloadWithRetry<T>(
     if (!outcome.retryable) throw outcome.error;
     last = outcome.error;
     if (attempt < options.retries) {
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, options.retryDelayMs * 2 ** attempt));
+      const delayMs = computeBackoffDelayMs(options.retryDelayMs, attempt);
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs));
     }
   }
   throw last ?? new Error(`Request failed: ${url}`);
@@ -474,6 +487,15 @@ export async function downloadSecOwnershipDataset(
     onPlan,
     onProgress,
   } = options;
+  if (!Number.isInteger(retries) || retries < 0) {
+    throw new Error(`retries must be a non-negative integer, got ${retries}`);
+  }
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new Error(`timeoutMs must be a positive finite number, got ${timeoutMs}`);
+  }
+  if (!Number.isFinite(retryDelayMs) || retryDelayMs < 0) {
+    throw new Error(`retryDelayMs must be a non-negative finite number, got ${retryDelayMs}`);
+  }
   const dataset = PUBLIC_SEC_OWNERSHIP_DATASET;
   const root = resolve(destination);
   const requestOptions = { fetcher, timeoutMs, retries, retryDelayMs };
@@ -490,6 +512,11 @@ export async function downloadSecOwnershipDataset(
     requestOptions,
   );
   const snapshot = parseSecOwnershipDatasetSnapshot(JSON.parse(snapshotText));
+  if (snapshot.dataset !== PUBLIC_SEC_OWNERSHIP_DATASET) {
+    throw new Error(
+      `snapshot.json declares dataset "${snapshot.dataset}", expected "${PUBLIC_SEC_OWNERSHIP_DATASET}"`,
+    );
+  }
   await onSnapshot?.(snapshot);
 
   const wanted: DatasetFile[] = selectDatasetFiles(snapshot, { table, year }).map(

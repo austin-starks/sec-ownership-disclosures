@@ -34,11 +34,46 @@ describe("resolveIssuerTicker", () => {
     expect(resolveIssuerTicker(filed)).toBe(expected);
   });
 
-  it.each(["MTLp", "CELGr", "WRKw"])("keeps the lowercase class letter in %j", (filed) => {
-    expect(resolveIssuerTicker(filed)).toBe(filed);
+  it.each([
+    ["MTLp", "MTLp"],
+    ["CELGr", "CELGr"],
+    ["WRKw", "WRKw"],
+    ["NYSE: MTLp", "MTLp"],
+    ["(MTLp)", "MTLp"],
+    ["MTLp, MTL", "MTLp"],
+    ["MTLp / MTL", "MTLp"],
+  ])("keeps the lowercase class letter in %j as %j", (filed, expected) => {
+    expect(resolveIssuerTicker(filed)).toBe(expected);
   });
 
-  it.each([null, undefined, "", "   ", "none", "None", "n/a", "N/A", "NA", "1314152", "GRAYBAR", "NOT TRADED"])(
+  it("keeps real single-token symbols like SEE while rejecting multi-word prose", () => {
+    expect(resolveIssuerTicker("SEE")).toBe("SEE");
+    expect(resolveIssuerTicker("SEE NOTE")).toBeNull();
+    expect(resolveIssuerTicker("NO DATA")).toBeNull();
+  });
+
+  it.each([
+    null,
+    undefined,
+    "",
+    "   ",
+    "none",
+    "None",
+    "NONE",
+    "n/a",
+    "N/A",
+    "NA",
+    "N.A",
+    "N.A.",
+    "N O N E",
+    "N A",
+    "SEE FOOTNOTE 1",
+    "NO TICKER",
+    "NOT LISTED",
+    "1314152",
+    "GRAYBAR",
+    "NOT TRADED",
+  ])(
     "returns null for %j, which names no listed symbol",
     (filed) => {
       expect(resolveIssuerTicker(filed)).toBeNull();

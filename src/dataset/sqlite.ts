@@ -12,20 +12,29 @@
  * the package does not declare has no type, so each value keeps the type it
  * was bound with.
  */
-import { randomUUID } from "node:crypto";
-import { mkdir, rename, stat, unlink } from "node:fs/promises";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { link, mkdir, mkdtemp, rm, stat } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { THIRTEEN_F_FILINGS_COLUMNS, THIRTEEN_F_HOLDINGS_COLUMNS } from "../lake/holdingsTables";
 import { INSIDER_FILINGS_COLUMNS, INSIDER_TRANSACTIONS_COLUMNS } from "../lake/insiderLakeTables";
 import { insiderFilingCeoColumnsFromShard } from "../lake/insiderShardRows";
-import { selectDatasetFiles } from "./download";
+import { SEC_OWNERSHIP_DATASET_TABLES, selectDatasetFiles } from "./download";
 import type {
   DatasetFile,
   DatasetSelection,
   SecOwnershipDatasetSnapshot,
   SecOwnershipTable,
 } from "./download";
+
+const DEFAULT_BUSY_TIMEOUT_MS = 5_000;
+const LINK_FALLBACK_CODES = new Set(["EEXIST", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM", "EMLINK"]);
+const RECOVERY_SUFFIXES = ["-wal", "-shm", "-journal"] as const;
+const INDEXED_COLUMNS: ReadonlyArray<readonly [column: string, suffix: string]> = [
+  ["availableAt", "available_at"],
+  ["issuerCik", "issuer_cik"],
+  ["accession", "accession"],
+  ["cusip", "cusip"],
+];
 
 export interface MaterializeSecOwnershipSqliteOptions {
   datasetDirectory: string;
@@ -37,6 +46,8 @@ export interface MaterializeSecOwnershipSqliteOptions {
    * download reads a file that was never fetched and dies partway through.
    */
   selection?: DatasetSelection;
+  /** SQLite busy timeout in milliseconds when refreshing an existing database (default: 5000). */
+  busyTimeoutMs?: number;
   /** Overridable for tests, so the suite never needs a real Parquet file. */
   readParquetFile?: (path: string) => Promise<readonly Record<string, unknown>[]>;
   onProgress?: (message: string) => void;
@@ -128,11 +139,20 @@ function quote(identifier: string): string {
  * TIMESTAMP as JS Dates: a DATE is written as `YYYY-MM-DD`, a TIMESTAMP as the
  * full ISO string. Everything else is stringified.
  */
-function bindable(value: unknown, lakeType: string | undefined): null | number | bigint | string | Uint8Array {
+function bindable(
+  value: unknown,
+  lakeType: string | undefined,
+  context: string,
+): null | number | bigint | string | Uint8Array {
   if (value === null || value === undefined) return null;
   if (lakeType === "DATE" && value instanceof Date) return value.toISOString().slice(0, 10);
   if (typeof value === "boolean") return value ? 1n : 0n;
-  if (typeof value === "number") return Number.isSafeInteger(value) ? BigInt(value) : value;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new Error(`non-finite number in ${context}: ${String(value)}`);
+    }
+    return Number.isSafeInteger(value) ? BigInt(value) : value;
+  }
   if (typeof value === "bigint" || typeof value === "string") return value;
   if (value instanceof Date) return value.toISOString();
   if (value instanceof Uint8Array) return value;
@@ -160,19 +180,137 @@ function resolveInsideDirectory(rootDirectory: string, relativePath: string): st
   return target;
 }
 
-async function unlinkIfPresent(path: string): Promise<void> {
-  await unlink(path).catch((error: unknown) => {
+interface StagedTableSpec {
+  table: SecOwnershipTable;
+  columns: readonly string[];
+  indexes: ReadonlyArray<{ name: string; column: string }>;
+  rows: number;
+}
+
+async function statIfPresent(path: string) {
+  try {
+    return await stat(path);
+  } catch (error: unknown) {
     const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
-    if (code !== "ENOENT") throw error;
-  });
+    if (code === "ENOENT") return null;
+    throw error;
+  }
 }
 
-async function removeSqliteSidecars(path: string): Promise<void> {
-  await Promise.all([unlinkIfPresent(`${path}-shm`), unlinkIfPresent(`${path}-wal`)]);
+async function hasOrphanedRecoveryFiles(database: string): Promise<boolean> {
+  const present = await Promise.all(RECOVERY_SUFFIXES.map((suffix) => statIfPresent(`${database}${suffix}`)));
+  return present.some(Boolean);
 }
 
-async function removeSqliteFiles(path: string): Promise<void> {
-  await Promise.all([unlinkIfPresent(path), removeSqliteSidecars(path)]);
+/**
+ * Refresh an existing destination database in place under SQLite's writer lock.
+ *
+ * Replacing the file inode or deleting sidecar journals disconnects live WAL
+ * readers/writers and can discard committed transactions or user-owned tables.
+ * Copying from the finished staging file inside one `BEGIN IMMEDIATE`
+ * transaction preserves open readers' snapshots, keeps the same inode, leaves
+ * application tables intact, and rolls back cleanly on any failure.
+ */
+function publishIntoExistingDatabase(
+  DatabaseSyncCtor: typeof import("node:sqlite").DatabaseSync,
+  database: string,
+  stagedPath: string,
+  stagedTables: readonly StagedTableSpec[],
+  busyTimeoutMs: number,
+): void {
+  const db = new DatabaseSyncCtor(database);
+  let attached = false;
+  let inTransaction = false;
+  try {
+    db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+    db.prepare("ATTACH DATABASE ? AS staged").run(stagedPath);
+    attached = true;
+    db.exec("BEGIN IMMEDIATE");
+    inTransaction = true;
+
+    for (const managedTable of SEC_OWNERSHIP_DATASET_TABLES) {
+      db.exec(`DROP TABLE IF EXISTS main.${quote(managedTable)}`);
+    }
+    db.exec(`DROP TABLE IF EXISTS main.${quote("dataset_snapshot")}`);
+
+    for (const spec of stagedTables) {
+      db.exec(
+        `CREATE TABLE main.${quote(spec.table)} (${spec.columns.map((c) => columnDefinition(spec.table, c)).join(", ")})`,
+      );
+      db.exec(`INSERT INTO main.${quote(spec.table)} SELECT * FROM staged.${quote(spec.table)}`);
+      for (const index of spec.indexes) {
+        db.exec(`CREATE INDEX main.${quote(index.name)} ON ${quote(spec.table)} (${quote(index.column)})`);
+      }
+      const countRow = db
+        .prepare(`SELECT COUNT(*) AS count FROM main.${quote(spec.table)}`)
+        .get() as { count?: unknown } | undefined;
+      if (Number(countRow?.count) !== spec.rows) {
+        throw new Error(
+          `SQLite row count mismatch for ${spec.table}: expected ${spec.rows}, received ${String(countRow?.count)}`,
+        );
+      }
+    }
+
+    db.exec(
+      `CREATE TABLE main.${quote("dataset_snapshot")} (dataset TEXT NOT NULL, generated_at TEXT NOT NULL, schema_version INTEGER NOT NULL)`,
+    );
+    db.exec(
+      `INSERT INTO main.${quote("dataset_snapshot")} SELECT dataset, generated_at, schema_version FROM staged.${quote("dataset_snapshot")}`,
+    );
+
+    db.exec("COMMIT");
+    inTransaction = false;
+  } catch (error) {
+    if (inTransaction) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // Transaction was already rolled back by SQLite.
+      }
+    }
+    throw error;
+  } finally {
+    if (attached) {
+      try {
+        db.exec("DETACH DATABASE staged");
+      } catch {
+        // Closing the connection detaches any attached databases.
+      }
+    }
+    db.close();
+  }
+}
+
+async function publishDatabase(
+  DatabaseSyncCtor: typeof import("node:sqlite").DatabaseSync,
+  database: string,
+  stagedPath: string,
+  stagedTables: readonly StagedTableSpec[],
+  busyTimeoutMs: number,
+): Promise<void> {
+  if (await statIfPresent(database)) {
+    publishIntoExistingDatabase(DatabaseSyncCtor, database, stagedPath, stagedTables, busyTimeoutMs);
+    return;
+  }
+
+  // A journal without its main database may hold the only surviving recovery data.
+  if (await hasOrphanedRecoveryFiles(database)) {
+    if (await statIfPresent(database)) {
+      publishIntoExistingDatabase(DatabaseSyncCtor, database, stagedPath, stagedTables, busyTimeoutMs);
+      return;
+    }
+    throw new Error(`SQLite recovery files exist without their database at ${database}`);
+  }
+
+  try {
+    await link(stagedPath, database);
+  } catch (error: unknown) {
+    const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
+    if (!LINK_FALLBACK_CODES.has(code)) throw error;
+    // Another publisher won creation, or the filesystem does not support hard links:
+    // publish the complete schema and data in a single destination transaction.
+    publishIntoExistingDatabase(DatabaseSyncCtor, database, stagedPath, stagedTables, busyTimeoutMs);
+  }
 }
 
 export async function materializeSecOwnershipSqlite(
@@ -182,14 +320,22 @@ export async function materializeSecOwnershipSqlite(
   const datasetDirectory = resolve(options.datasetDirectory);
   const database = resolve(options.databasePath);
   const readParquet = options.readParquetFile ?? defaultReadParquetFile;
+  const busyTimeoutMs = options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS;
+  if (!Number.isInteger(busyTimeoutMs) || busyTimeoutMs < 0) {
+    throw new Error(`busyTimeoutMs must be a non-negative integer, got ${busyTimeoutMs}`);
+  }
 
   await mkdir(dirname(database), { recursive: true });
-  // Built beside the target with a unique temp name and renamed at the end, so
-  // concurrent or interrupted runs never collide or leave a half-populated DB.
-  const building = `${database}.building-${process.pid}-${randomUUID()}`;
-  await removeSqliteFiles(building);
+  if (!(await statIfPresent(database)) && (await hasOrphanedRecoveryFiles(database))) {
+    throw new Error(`SQLite recovery files exist without their database at ${database}`);
+  }
 
-  const written: Array<{ table: SecOwnershipTable; rows: number }> = [];
+  // Build in a private staging directory beside the target so long Parquet reads
+  // never hold a writer lock on an existing database or leave partial files behind.
+  const stage = await mkdtemp(`${database}.partial-`);
+  const building = join(stage, "snapshot.sqlite");
+
+  const stagedTables: StagedTableSpec[] = [];
   try {
     const db = new DatabaseSync(building);
     let finalized = false;
@@ -243,7 +389,9 @@ export async function materializeSecOwnershipSqlite(
           try {
             for (const row of parquetRows) {
               const stored = storedRow(table, row);
-              insert.run(...columns.map((column, index) => bindable(stored[column], lakeTypes[index])));
+              insert.run(
+                ...columns.map((column, index) => bindable(stored[column], lakeTypes[index], `${table}.${column}`)),
+              );
             }
             db.exec("COMMIT");
           } catch (error) {
@@ -260,19 +408,15 @@ export async function materializeSecOwnershipSqlite(
 
         // The indexes every question starts from: who filed, about which issuer,
         // and what was knowable by a date.
-        if (columns.includes("availableAt")) {
-          db.exec(`CREATE INDEX IF NOT EXISTS ${quote(`${table}_available_at`)} ON ${quote(table)} ("availableAt")`);
+        const indexes: Array<{ name: string; column: string }> = [];
+        for (const [column, suffix] of INDEXED_COLUMNS) {
+          if (columns.includes(column)) {
+            const name = `${table}_${suffix}`;
+            db.exec(`CREATE INDEX IF NOT EXISTS ${quote(name)} ON ${quote(table)} (${quote(column)})`);
+            indexes.push({ name, column });
+          }
         }
-        if (columns.includes("issuerCik")) {
-          db.exec(`CREATE INDEX IF NOT EXISTS ${quote(`${table}_issuer_cik`)} ON ${quote(table)} ("issuerCik")`);
-        }
-        if (columns.includes("accession")) {
-          db.exec(`CREATE INDEX IF NOT EXISTS ${quote(`${table}_accession`)} ON ${quote(table)} ("accession")`);
-        }
-        if (columns.includes("cusip")) {
-          db.exec(`CREATE INDEX IF NOT EXISTS ${quote(`${table}_cusip`)} ON ${quote(table)} ("cusip")`);
-        }
-        written.push({ table, rows });
+        stagedTables.push({ table, columns, indexes, rows });
       }
 
       db.exec(
@@ -284,8 +428,8 @@ export async function materializeSecOwnershipSqlite(
         options.snapshot.schemaVersion
       );
 
-      // Flush WAL pages into the main file and leave WAL mode so the renamed
-      // database is self-contained without needing `-wal`/`-shm` sidecars.
+      // Flush WAL pages into the main file and leave WAL mode so a newly linked
+      // database is self-contained without `-wal`/`-shm` sidecars.
       db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
       db.exec("PRAGMA journal_mode = DELETE");
       finalized = true;
@@ -301,12 +445,13 @@ export async function materializeSecOwnershipSqlite(
       db.close();
     }
 
-    await removeSqliteSidecars(building);
-    await removeSqliteFiles(database);
-    await rename(building, database);
-    return { database, tables: written, bytes: (await stat(database)).size };
-  } catch (error) {
-    await removeSqliteFiles(building).catch(() => undefined);
-    throw error;
+    await publishDatabase(DatabaseSync, database, building, stagedTables, busyTimeoutMs);
+    return {
+      database,
+      tables: stagedTables.map(({ table, rows }) => ({ table, rows })),
+      bytes: (await stat(database)).size,
+    };
+  } finally {
+    await rm(stage, { recursive: true, force: true });
   }
 }
