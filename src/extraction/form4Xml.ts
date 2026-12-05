@@ -32,51 +32,96 @@ import type {
 export const SEC_ACCEPTANCE_AVAILABILITY_SOURCE = "sec_acceptance_datetime";
 
 const DOCUMENT_OPEN_PATTERN = /<ownershipDocument(?=[\s>])/;
-const DOCUMENT_CLOSE = "</ownershipDocument>";
+const DOCUMENT_CLOSE_PATTERN = /<\/ownershipDocument\s*>/;
 
-function sliceOwnershipDocument(text: string): string | null {
-  let cursor = 0;
-  let start = -1;
+function findTagOutsideIgnored(text: string, pattern: RegExp, from: number): RegExpExecArray | null {
+  let cursor = from;
   while (cursor < text.length) {
     const commentStart = text.indexOf("<!--", cursor);
-    const searchEnd = commentStart >= 0 ? commentStart : text.length;
-    const match = DOCUMENT_OPEN_PATTERN.exec(text.slice(cursor, searchEnd));
-    if (match) {
-      start = cursor + match.index;
-      break;
-    }
-    if (commentStart < 0) break;
-    const commentEnd = text.indexOf("-->", commentStart + 4);
-    if (commentEnd < 0) break;
-    cursor = commentEnd + 3;
-  }
-  if (start < 0) return null;
+    const cdataStart = text.indexOf("<![CDATA[", cursor);
 
-  let closeCursor = start + "<ownershipDocument".length;
-  while (closeCursor < text.length) {
-    const commentStart = text.indexOf("<!--", closeCursor);
-    const closeIdx = text.indexOf(DOCUMENT_CLOSE, closeCursor);
-    if (closeIdx < 0) return null;
-    if (commentStart >= 0 && commentStart < closeIdx) {
-      const commentEnd = text.indexOf("-->", commentStart + 4);
-      if (commentEnd < 0) return null;
-      closeCursor = commentEnd + 3;
-      continue;
+    let ignoreStart = -1;
+    let ignoreTerminator = "";
+    let ignorePrefixLen = 0;
+    if (commentStart >= 0 && (cdataStart < 0 || commentStart < cdataStart)) {
+      ignoreStart = commentStart;
+      ignoreTerminator = "-->";
+      ignorePrefixLen = 4;
+    } else if (cdataStart >= 0) {
+      ignoreStart = cdataStart;
+      ignoreTerminator = "]]>";
+      ignorePrefixLen = 9;
     }
-    return text.slice(start, closeIdx + DOCUMENT_CLOSE.length);
+
+    const searchEnd = ignoreStart >= 0 ? ignoreStart : text.length;
+    const match = pattern.exec(text.slice(cursor, searchEnd));
+    if (match) {
+      match.index += cursor;
+      return match;
+    }
+    if (ignoreStart < 0) return null;
+    const ignoreEnd = text.indexOf(ignoreTerminator, ignoreStart + ignorePrefixLen);
+    if (ignoreEnd < 0) return null;
+    cursor = ignoreEnd + ignoreTerminator.length;
+  }
+  return null;
+}
+
+function sliceOwnershipDocument(text: string): string | null {
+  const openMatch = findTagOutsideIgnored(text, DOCUMENT_OPEN_PATTERN, 0);
+  if (!openMatch) return null;
+  const closeMatch = findTagOutsideIgnored(
+    text,
+    DOCUMENT_CLOSE_PATTERN,
+    openMatch.index + openMatch[0].length,
+  );
+  if (!closeMatch) return null;
+  return text.slice(openMatch.index, closeMatch.index + closeMatch[0].length);
+}
+
+function extractFromXmlBlocks(text: string): string | null {
+  const xmlOpenPattern = /<XML>/gi;
+  const xmlClosePattern = /<\/XML>/gi;
+  let searchFrom = 0;
+  while (searchFrom < text.length) {
+    xmlClosePattern.lastIndex = searchFrom;
+    const closeMatch = xmlClosePattern.exec(text);
+    if (!closeMatch) break;
+
+    // Advance to the last <XML> open tag before this </XML> so an unclosed <XML>
+    // mention in preceding prose/exhibits cannot swallow the real <XML> block.
+    xmlOpenPattern.lastIndex = searchFrom;
+    let lastOpen: RegExpExecArray | null = null;
+    for (
+      let openMatch = xmlOpenPattern.exec(text);
+      openMatch && openMatch.index < closeMatch.index;
+      openMatch = xmlOpenPattern.exec(text)
+    ) {
+      lastOpen = openMatch;
+    }
+    if (lastOpen) {
+      const inner = text.slice(lastOpen.index + lastOpen[0].length, closeMatch.index);
+      const sliced = sliceOwnershipDocument(inner);
+      if (sliced !== null) return sliced;
+    }
+    searchFrom = closeMatch.index + closeMatch[0].length;
   }
   return null;
 }
 
 function extractOwnershipDocumentXml(submission: string): string | null {
-  // Prefer <XML>...</XML> blocks when present so preceding headers, comments,
-  // or non-XML documents mentioning <ownershipDocument cannot hijack parsing.
-  for (const match of submission.matchAll(/<XML>([\s\S]*?)<\/XML>/gi)) {
-    const inner = match[1];
-    if (inner === undefined) continue;
-    const sliced = sliceOwnershipDocument(inner);
+  // Prefer <DOCUMENT>...<XML>...</XML>...</DOCUMENT> blocks first so an unclosed
+  // <XML> mention in an earlier exhibit document is isolated from the ownership document.
+  for (const docMatch of submission.matchAll(/<DOCUMENT>([\s\S]*?)<\/DOCUMENT>/gi)) {
+    const docInner = docMatch[1];
+    if (docInner === undefined) continue;
+    const sliced = extractFromXmlBlocks(docInner);
     if (sliced !== null) return sliced;
   }
+
+  // Next check <XML>...</XML> blocks directly (for submissions without <DOCUMENT> wrappers).
+  const fromXml = extractFromXmlBlocks(submission);
+  if (fromXml !== null) return fromXml;
 
   // Fallback for direct raw XML submissions without an <XML> wrapper.
   const headerEnd = /<\/SEC-HEADER>/i.exec(submission);

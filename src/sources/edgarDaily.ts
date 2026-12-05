@@ -14,6 +14,7 @@ import type { SecHttp } from "./http";
  * block and allow the lake to go silently stale.
  */
 const EDGAR_ARCHIVES = "https://www.sec.gov/Archives";
+const ASCII_CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 
 export function edgarDailyFormIndexUrl(isoDate: string): string {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate);
@@ -43,9 +44,9 @@ export function edgarArchiveUrl(fileName: string): string {
   if (
     !trimmed ||
     trimmed.includes("\\") ||
-    trimmed.includes("\0") ||
     trimmed.includes("?") ||
-    trimmed.includes("#")
+    trimmed.includes("#") ||
+    ASCII_CONTROL_CHARS.test(trimmed)
   ) {
     throw new Error(`Invalid EDGAR archive path: "${fileName}"`);
   }
@@ -64,7 +65,7 @@ export function edgarArchiveUrl(fileName: string): string {
           decoded.includes("\\") ||
           decoded.includes("?") ||
           decoded.includes("#") ||
-          decoded.includes("\0")
+          ASCII_CONTROL_CHARS.test(decoded)
         );
       } catch {
         return true;

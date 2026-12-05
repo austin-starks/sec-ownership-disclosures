@@ -49,6 +49,11 @@ describe("edgarArchiveUrl", () => {
     expect(() => edgarArchiveUrl("edgar/data/1/2.txt#section")).toThrow(/Invalid EDGAR archive path/);
     expect(() => edgarArchiveUrl("edgar/data/1/2.txt%3Ffoo=bar")).toThrow(/Invalid EDGAR archive path/);
     expect(() => edgarArchiveUrl("edgar/data/1/2.txt%23section")).toThrow(/Invalid EDGAR archive path/);
+    expect(() => edgarArchiveUrl("edgar/..\n/secret.txt")).toThrow(/Invalid EDGAR archive path/);
+    expect(() => edgarArchiveUrl("edgar/..\r/secret.txt")).toThrow(/Invalid EDGAR archive path/);
+    expect(() => edgarArchiveUrl("edgar/..\t/secret.txt")).toThrow(/Invalid EDGAR archive path/);
+    expect(() => edgarArchiveUrl("edgar/..%0a/secret.txt")).toThrow(/Invalid EDGAR archive path/);
+    expect(() => edgarArchiveUrl("edgar/data/1/2.txt\x7f")).toThrow(/Invalid EDGAR archive path/);
     expect(() => edgarArchiveUrl("")).toThrow(/Invalid EDGAR archive path/);
   });
 });

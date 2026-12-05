@@ -318,4 +318,37 @@ describe("form4Xml", () => {
     expect(parsed.filings[0]?.issuerTicker).toBe("ATEX");
     expect(parsed.transactions).toHaveLength(3);
   });
+
+  it("ignores CDATA sections containing </ownershipDocument> or <!-- and supports whitespace in closing tag", () => {
+    const withCdataAndSpacedClose = ANTERIX_4A
+      .replace(
+        "<aff10b5One>0</aff10b5One>",
+        "<aff10b5One>0</aff10b5One>\n    <remarks><![CDATA[contains </ownershipDocument> and unclosed <!-- comment]]></remarks>",
+      )
+      .replace("</ownershipDocument>", "</ownershipDocument  >");
+    const parsed = parseEdgarOwnershipSubmission(withCdataAndSpacedClose, "raw");
+    expect(parsed.filings).toHaveLength(1);
+    expect(parsed.filings[0]?.issuerTicker).toBe("ATEX");
+    expect(parsed.transactions).toHaveLength(3);
+  });
+
+  it("ignores an unclosed <XML> mention in a preceding exhibit document or prose", () => {
+    const withUnclosedExhibitXml = ANTERIX_4A.replace(
+      "<DOCUMENT>",
+      "<DOCUMENT>\n<TYPE>EX-99\n<TEXT>\nSee <XML> and <ownershipDocument> example (no closing tag)\n</TEXT>\n</DOCUMENT>\n<DOCUMENT>",
+    );
+    const parsedExhibit = parseEdgarOwnershipSubmission(withUnclosedExhibitXml, "raw");
+    expect(parsedExhibit.filings).toHaveLength(1);
+    expect(parsedExhibit.filings[0]?.issuerTicker).toBe("ATEX");
+    expect(parsedExhibit.transactions).toHaveLength(3);
+
+    // Also works without <DOCUMENT> wrappers when an unclosed <XML> appears before the real <XML>.
+    const withUnclosedProseXml = JOINT_4.replace(
+      "<XML>",
+      "Note: <XML> <ownershipDocument> preview\n<XML>",
+    );
+    const parsedProse = parseEdgarOwnershipSubmission(withUnclosedProseXml, "raw");
+    expect(parsedProse.filings).toHaveLength(2);
+    expect(parsedProse.transactions).toHaveLength(1);
+  });
 });

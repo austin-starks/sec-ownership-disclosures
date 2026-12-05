@@ -61,9 +61,9 @@ function splitSlashList(token: string): string[] {
 }
 
 function normalizeSymbolToken(raw: string): string | null {
-  if (CLASS_SUFFIX.test(raw)) return raw;
   const upper = raw.toUpperCase();
   if (PLACEHOLDERS.has(upper)) return null;
+  if (CLASS_SUFFIX.test(raw)) return raw;
   return SYMBOL.test(upper) ? upper : null;
 }
 
@@ -72,10 +72,12 @@ export function resolveIssuerTicker(filed: string | null | undefined): string | 
   const trimmed = filed.trim();
   if (!trimmed) return null;
 
-  // Preserve original casing while stripping venue prefixes and wrapper punctuation so
-  // lowercase share-class suffixes (`NYSE: MTLp`, `MTLp, MTL`) survive before CLASS_SUFFIX checks.
+  // Preserve original casing while stripping venue prefixes, numeric footnote markers
+  // (`SIRI (1)`, `AAPL [1]`), and wrapper punctuation so lowercase share-class suffixes
+  // (`NYSE: MTLp`, `MTLp, MTL`) survive before CLASS_SUFFIX checks.
   const stripped = withoutVenue(
     trimmed
+      .replace(/\(\d+\)|\[\d+\]/g, " ")
       .replace(/["()[\]*]/g, " ")
       // `BF'B` uses an apostrophe as the class separator.
       .replace(/([A-Za-z])'([A-Za-z])(?=$|[\s,;/&])/g, "$1.$2")

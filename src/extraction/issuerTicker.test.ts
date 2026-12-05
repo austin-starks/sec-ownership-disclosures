@@ -16,6 +16,9 @@ describe("resolveIssuerTicker", () => {
     ["ASX:LNW", "LNW"],
     ["BF'B", "BF.B"],
     ["N O G", "NOG"],
+    ["SIRI (1)", "SIRI"],
+    ["AAPL [1]", "AAPL"],
+    ["MTLp (1)", "MTLp"],
   ])("cleans %j to %j", (filed, expected) => {
     expect(resolveIssuerTicker(filed)).toBe(expected);
   });
@@ -67,9 +70,14 @@ describe("resolveIssuerTicker", () => {
     "N.A.",
     "N O N E",
     "N A",
+    "Na, AAPL",
+    "NONe, AAPL",
+    "NULl, AAPL",
     "SEE FOOTNOTE 1",
+    "SEE FOOTNOTE (1)",
     "NO TICKER",
     "NOT LISTED",
+    "(1)",
     "1314152",
     "GRAYBAR",
     "NOT TRADED",

@@ -27,6 +27,7 @@ import type {
 } from "./download";
 
 const DEFAULT_BUSY_TIMEOUT_MS = 5_000;
+const MAX_BUSY_TIMEOUT_MS = 2_147_483_647;
 const LINK_FALLBACK_CODES = new Set(["EEXIST", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM", "EMLINK"]);
 const RECOVERY_SUFFIXES = ["-wal", "-shm", "-journal"] as const;
 const INDEXED_COLUMNS: ReadonlyArray<readonly [column: string, suffix: string]> = [
@@ -321,8 +322,8 @@ export async function materializeSecOwnershipSqlite(
   const database = resolve(options.databasePath);
   const readParquet = options.readParquetFile ?? defaultReadParquetFile;
   const busyTimeoutMs = options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS;
-  if (!Number.isInteger(busyTimeoutMs) || busyTimeoutMs < 0) {
-    throw new Error(`busyTimeoutMs must be a non-negative integer, got ${busyTimeoutMs}`);
+  if (!Number.isInteger(busyTimeoutMs) || busyTimeoutMs < 0 || busyTimeoutMs > MAX_BUSY_TIMEOUT_MS) {
+    throw new Error(`busyTimeoutMs must be an integer between 0 and ${MAX_BUSY_TIMEOUT_MS}, got ${busyTimeoutMs}`);
   }
 
   await mkdir(dirname(database), { recursive: true });

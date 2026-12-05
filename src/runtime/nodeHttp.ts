@@ -32,17 +32,23 @@ function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
 }
 
-function parseRetryAfterMs(headerValue: string | null): number | null {
+export function parseRetryAfterMs(headerValue: string | null, nowMs: number = Date.now()): number | null {
   if (!headerValue) return null;
   const trimmed = headerValue.trim();
   if (!trimmed) return null;
-  const seconds = Number(trimmed);
-  if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(MAX_RETRY_DELAY_MS, Math.ceil(seconds * 1000));
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (!Number.isSafeInteger(seconds)) return MAX_RETRY_DELAY_MS;
+    return Math.min(MAX_RETRY_DELAY_MS, seconds * 1000);
+  }
+  // Reject numeric-looking non-integer values (negatives, floats, scientific notation)
+  // before falling through to Date.parse, which accepts strings like "-5" or "1.5" in V8.
+  if (/^[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(trimmed)) {
+    return null;
   }
   const timestamp = Date.parse(trimmed);
   if (Number.isFinite(timestamp)) {
-    return Math.min(MAX_RETRY_DELAY_MS, Math.max(0, timestamp - Date.now()));
+    return Math.min(MAX_RETRY_DELAY_MS, Math.max(0, timestamp - nowMs));
   }
   return null;
 }
@@ -55,12 +61,30 @@ function computeRetryDelayMs(baseDelayMs: number, attempt: number, retryAfterMs:
   return Math.min(MAX_RETRY_DELAY_MS, Math.max(jittered, retryAfterMs ?? 0));
 }
 
-function parseContentRangeTotal(headerValue: string | null): number | null {
+interface ParsedContentRange {
+  start: number;
+  end: number;
+  total: number;
+}
+
+function parseContentRange(headerValue: string | null): ParsedContentRange | null {
   if (!headerValue) return null;
-  const match = /^bytes\s+\d+-\d+\/(\d+)$/i.exec(headerValue.trim());
-  if (!match || !match[1]) return null;
-  const total = Number(match[1]);
-  return Number.isSafeInteger(total) && total > 0 ? total : null;
+  const match = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec(headerValue.trim());
+  if (!match || !match[1] || !match[2] || !match[3]) return null;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  const total = Number(match[3]);
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    !Number.isSafeInteger(total) ||
+    start < 0 ||
+    start > end ||
+    end >= total
+  ) {
+    return null;
+  }
+  return { start, end, total };
 }
 
 function httpStatusError(message: string, status: number): Error & { status: number } {
@@ -178,27 +202,39 @@ export function nodeFetchHttp(
     get: async (url: string): Promise<Buffer> =>
       requestWithRetry(url, undefined, async (response) => Buffer.from(await response.arrayBuffer())),
 
-    getRange: async (url: string, range: string): Promise<{ body: Buffer; totalBytes: number }> =>
-      requestWithRetry(url, { Range: range }, async (response) => {
+    getRange: async (url: string, range: string): Promise<{ body: Buffer; totalBytes: number }> => {
+      const normalizedRange = range.trim();
+      if (!/^bytes=(?:\d+-\d*|-\d+)$/i.test(normalizedRange)) {
+        throw new Error(`Invalid Range header "${range}": must start with "bytes=" and specify a valid byte range`);
+      }
+      return requestWithRetry(url, { Range: normalizedRange }, async (response) => {
         if (response.status !== 206) {
           await response.body?.cancel?.().catch(() => undefined);
           throw new NonRetryableHttpError(
-            `GET ${url} (${range}) -> expected 206 Partial Content, got ${response.status}`,
+            `GET ${url} (${normalizedRange}) -> expected 206 Partial Content, got ${response.status}`,
             response.status,
           );
         }
-        const totalBytes = parseContentRangeTotal(response.headers?.get?.("content-range") ?? null);
-        if (totalBytes === null) {
+        const parsedRange = parseContentRange(response.headers?.get?.("content-range") ?? null);
+        if (parsedRange === null) {
           await response.body?.cancel?.().catch(() => undefined);
           throw new NonRetryableHttpError(
-            `GET ${url} (${range}) -> 206 response missing valid Content-Range total`,
+            `GET ${url} (${normalizedRange}) -> 206 response missing valid Content-Range bounds`,
             response.status,
+          );
+        }
+        const body = Buffer.from(await response.arrayBuffer());
+        const expectedLength = parsedRange.end - parsedRange.start + 1;
+        if (body.byteLength !== expectedLength) {
+          throw new Error(
+            `GET ${url} (${normalizedRange}) -> range body length ${body.byteLength} does not match Content-Range length ${expectedLength}`,
           );
         }
         return {
-          body: Buffer.from(await response.arrayBuffer()),
-          totalBytes,
+          body,
+          totalBytes: parsedRange.total,
         };
-      }),
+      });
+    },
   };
 }

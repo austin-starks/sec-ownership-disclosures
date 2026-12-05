@@ -1,4 +1,4 @@
-import { nodeFetchHttp } from "./nodeHttp";
+import { nodeFetchHttp, parseRetryAfterMs } from "./nodeHttp";
 
 function mockResponse(
   body: string | Buffer,
@@ -181,5 +181,83 @@ describe("nodeFetchHttp", () => {
       /Content-Range/i,
     );
     expect(missingHeaderCancelled).toBe(true);
+  });
+
+  it("validates Range prefix, Content-Range bounds, and body length matching Content-Range", async () => {
+    const http = nodeFetchHttp({
+      userAgent: "TestApp (test@example.com)",
+      minRequestIntervalMs: 0,
+      retries: 0,
+      fetcher: (async () => {
+        throw new Error("should not call fetch on invalid Range header");
+      }) as typeof fetch,
+    });
+    await expect(http.getRange!("https://www.sec.gov/files/archive.zip", "items=0-5")).rejects.toThrow(/bytes=/);
+
+    // Invalid bounds: start > end and end >= total
+    for (const invalidHeader of ["bytes 10-5/100", "bytes 0-100/100", "bytes 0-5/0"]) {
+      let cancelled = false;
+      const badBoundsHttp = nodeFetchHttp({
+        userAgent: "TestApp (test@example.com)",
+        minRequestIntervalMs: 0,
+        retries: 0,
+        fetcher: (async () =>
+          mockResponse("hello", {
+            status: 206,
+            headers: { "Content-Range": invalidHeader },
+            onCancel: () => {
+              cancelled = true;
+            },
+          })) as typeof fetch,
+      });
+      await expect(badBoundsHttp.getRange!("https://www.sec.gov/files/archive.zip", "bytes=0-4")).rejects.toThrow(
+        /Content-Range/i,
+      );
+      expect(cancelled).toBe(true);
+    }
+
+    // Truncated body shorter than end - start + 1 retries and fails cleanly if it stays truncated
+    let truncatedAttempts = 0;
+    const truncatedHttp = nodeFetchHttp({
+      userAgent: "TestApp (test@example.com)",
+      minRequestIntervalMs: 0,
+      retries: 1,
+      retryDelayMs: 1,
+      fetcher: (async () => {
+        truncatedAttempts += 1;
+        return mockResponse("hi", {
+          status: 206,
+          headers: { "Content-Range": "bytes 0-4/100" },
+        });
+      }) as typeof fetch,
+    });
+    await expect(truncatedHttp.getRange!("https://www.sec.gov/files/archive.zip", "bytes=0-4")).rejects.toThrow(
+      /does not match Content-Range length/,
+    );
+    expect(truncatedAttempts).toBe(2);
+  });
+});
+
+describe("parseRetryAfterMs", () => {
+  it("parses delta-seconds, HTTP-dates, caps at 60s, and rejects negative/float/malformed values", () => {
+    const now = Date.UTC(2026, 9, 21, 7, 28, 0);
+
+    // Delta-seconds
+    expect(parseRetryAfterMs("0", now)).toBe(0);
+    expect(parseRetryAfterMs("5", now)).toBe(5_000);
+    expect(parseRetryAfterMs("120", now)).toBe(60_000);
+
+    // HTTP-date
+    expect(parseRetryAfterMs("Wed, 21 Oct 2026 07:28:15 GMT", now)).toBe(15_000);
+    expect(parseRetryAfterMs("Wed, 21 Oct 2026 07:35:00 GMT", now)).toBe(60_000);
+    expect(parseRetryAfterMs("Wed, 21 Oct 2026 07:27:00 GMT", now)).toBe(0);
+
+    // Negative, float, malformed, empty
+    expect(parseRetryAfterMs("-5", now)).toBeNull();
+    expect(parseRetryAfterMs("1.5", now)).toBeNull();
+    expect(parseRetryAfterMs("-1.5", now)).toBeNull();
+    expect(parseRetryAfterMs("not-a-date", now)).toBeNull();
+    expect(parseRetryAfterMs("   ", now)).toBeNull();
+    expect(parseRetryAfterMs(null, now)).toBeNull();
   });
 });
