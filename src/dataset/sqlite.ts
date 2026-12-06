@@ -279,9 +279,13 @@ async function sha256File(path: string): Promise<string> {
 }
 
 async function availableBytes(path: string): Promise<number> {
-  const stats = await statfs(path, { bigint: true });
-  const bytes = stats.bavail * stats.bsize;
-  return bytes > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(bytes);
+  try {
+    const stats = await statfs(path, { bigint: true });
+    const bytes = stats.bavail * stats.bsize;
+    return bytes > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(bytes);
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
 }
 
 /**
@@ -535,6 +539,7 @@ export async function materializeSecOwnershipSqlite(
         if (files.length === 0) continue;
 
         const columns = [...DECLARED_COLUMNS[table]];
+        const knownColumns = new Set<string>(columns);
         db.exec(
           `CREATE TABLE IF NOT EXISTS ${quote(table)} (${columns.map((c) => columnDefinition(table, c)).join(", ")})`
         );
@@ -554,11 +559,19 @@ export async function materializeSecOwnershipSqlite(
           }
 
           for await (const parquetRows of readParquetChunks(parquetPath, rowChunkSize)) {
-            const first = parquetRows[0];
-            if (!first) continue;
+            if (parquetRows.length === 0) continue;
 
-            // Every row of one Parquet file has the same keys; a later year may add one.
-            const added = Object.keys(first).filter((key) => !columns.includes(key));
+            // Scan every row in the chunk for newly added columns (e.g. schema
+            // evolution or sparse extra columns appearing mid-chunk).
+            const added: string[] = [];
+            for (const row of parquetRows) {
+              for (const key of Object.keys(row)) {
+                if (!knownColumns.has(key)) {
+                  knownColumns.add(key);
+                  added.push(key);
+                }
+              }
+            }
             if (added.length > 0) {
               for (const column of added) {
                 db.exec(`ALTER TABLE ${quote(table)} ADD COLUMN ${columnDefinition(table, column)}`);

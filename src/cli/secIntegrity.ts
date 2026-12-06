@@ -20,31 +20,22 @@ import { parseThirteenFDataset } from "../extraction/infoTable";
 import { checkHoldingsWindow, type HoldingsWindowIntegrity } from "../integrity/holdingsChecks";
 import { checkInsiderWindow, type InsiderWindowIntegrity } from "../integrity/insiderChecks";
 
-interface ParsedFlag {
-  present: boolean;
-  value: string | null;
-}
+const INTEGRITY_VALUE_FLAGS = new Set([
+  "--dataset",
+  "--store",
+  "--round",
+  "--max-windows",
+  "--fs-root",
+  "--tigris-bucket",
+  "--tigris-endpoint",
+  "--tigris-prefix",
+]);
 
-function parseFlag(argv: readonly string[], flag: string): ParsedFlag {
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i];
-    if (token === undefined) continue;
-    if (token === flag) {
-      const next = argv[i + 1];
-      if (next === undefined || next.startsWith("--")) {
-        return { present: true, value: null };
-      }
-      return { present: true, value: next };
-    }
-    if (token.startsWith(`${flag}=`)) {
-      return { present: true, value: token.slice(flag.length + 1) };
-    }
+function requireFlagValue(flagName: string, rawValue: string | undefined): string {
+  if (rawValue === undefined || rawValue.trim() === "") {
+    throw new Error(`${flagName} requires a non-empty value`);
   }
-  return { present: false, value: null };
-}
-
-function argValue(argv: readonly string[], flag: string): string | null {
-  return parseFlag(argv, flag).value;
+  return rawValue;
 }
 
 function envValue(env: NodeJS.ProcessEnv, name: string): string | null {
@@ -102,33 +93,107 @@ export function parseIntegrityOptions(
   argv: string[],
   env: NodeJS.ProcessEnv = process.env,
 ): IntegrityCliOptions {
-  const dataset = argValue(argv, "--dataset");
-  if (dataset !== "form345" && dataset !== "form13f") throw new Error("--dataset must be form345 or form13f");
-  const store = argValue(argv, "--store") ?? "tigris";
-  if (store !== "tigris" && store !== "fs") throw new Error("--store must be tigris or fs");
-  const roundId = argValue(argv, "--round") ?? "";
-  if (!roundId) throw new Error("--round is required (receipts to cross-check)");
+  let datasetRaw: string | undefined;
+  let storeRaw: string | undefined;
+  let roundRaw: string | undefined;
+  let maxWindowsRaw: string | undefined;
+  let fsRootRaw: string | undefined;
+  let tigrisBucketRaw: string | undefined;
+  let tigrisEndpointRaw: string | undefined;
+  let tigrisPrefixRaw: string | undefined;
+  let run = false;
 
-  const maxWindowsFlag = parseFlag(argv, "--max-windows");
-  let maxWindows: number | null = null;
-  if (maxWindowsFlag.present) {
-    const raw = maxWindowsFlag.value;
-    if (raw === null || raw.trim() === "") {
-      throw new Error("--max-windows requires a positive integer");
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === undefined) continue;
+
+    if (!token.startsWith("-")) {
+      throw new Error(`unexpected argument: ${token}`);
     }
-    const trimmed = raw.trim();
+
+    const eqIndex = token.indexOf("=");
+    const flagName = eqIndex >= 0 ? token.slice(0, eqIndex) : token;
+    const inlineValue = eqIndex >= 0 ? token.slice(eqIndex + 1) : undefined;
+
+    if (flagName === "--run") {
+      if (inlineValue !== undefined) {
+        throw new Error("--run does not take a value");
+      }
+      run = true;
+      continue;
+    }
+
+    if (!INTEGRITY_VALUE_FLAGS.has(flagName)) {
+      throw new Error(`unknown option: ${flagName}`);
+    }
+
+    let rawValue: string | undefined;
+    if (inlineValue !== undefined) {
+      rawValue = inlineValue;
+    } else {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith("--") && next !== "-h") {
+        rawValue = next;
+        i += 1;
+      }
+    }
+
+    const value = requireFlagValue(flagName, rawValue);
+    switch (flagName) {
+      case "--dataset":
+        datasetRaw = value;
+        break;
+      case "--store":
+        storeRaw = value;
+        break;
+      case "--round":
+        roundRaw = value;
+        break;
+      case "--max-windows":
+        maxWindowsRaw = value;
+        break;
+      case "--fs-root":
+        fsRootRaw = value;
+        break;
+      case "--tigris-bucket":
+        tigrisBucketRaw = value;
+        break;
+      case "--tigris-endpoint":
+        tigrisEndpointRaw = value;
+        break;
+      case "--tigris-prefix":
+        tigrisPrefixRaw = value;
+        break;
+    }
+  }
+
+  if (datasetRaw !== "form345" && datasetRaw !== "form13f") {
+    throw new Error("--dataset must be form345 or form13f");
+  }
+  const store = storeRaw ?? "tigris";
+  if (store !== "tigris" && store !== "fs") {
+    throw new Error("--store must be tigris or fs");
+  }
+  const roundId = roundRaw?.trim() ?? "";
+  if (!roundId) {
+    throw new Error("--round is required (receipts to cross-check)");
+  }
+
+  let maxWindows: number | null = null;
+  if (maxWindowsRaw !== undefined) {
+    const trimmed = maxWindowsRaw.trim();
     if (!/^\d+$/.test(trimmed)) {
-      throw new Error(`--max-windows must be a positive integer, got "${raw}"`);
+      throw new Error(`--max-windows must be a positive integer, got "${maxWindowsRaw}"`);
     }
     const parsed = Number(trimmed);
     if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-      throw new Error(`--max-windows must be a positive integer, got "${raw}"`);
+      throw new Error(`--max-windows must be a positive integer, got "${maxWindowsRaw}"`);
     }
     maxWindows = parsed;
   }
 
   const tigrisBucket =
-    argValue(argv, "--tigris-bucket")?.trim() ||
+    tigrisBucketRaw?.trim() ||
     envValue(env, "TIGRIS_BUCKET") ||
     envValue(env, "S3_BUCKET") ||
     "";
@@ -138,20 +203,20 @@ export function parseIntegrityOptions(
     );
   }
   return {
-    dataset,
+    dataset: datasetRaw,
     store,
     roundId,
-    run: argv.includes("--run"),
+    run,
     maxWindows,
-    fsRoot: argValue(argv, "--fs-root") ?? "/tmp/sec-backfill",
+    fsRoot: fsRootRaw ?? "/tmp/sec-backfill",
     tigrisBucket,
     tigrisEndpoint:
-      argValue(argv, "--tigris-endpoint")?.trim() ||
+      tigrisEndpointRaw?.trim() ||
       envValue(env, "TIGRIS_ENDPOINT") ||
       envValue(env, "S3_ENDPOINT") ||
       "https://fly.storage.tigris.dev",
     tigrisPrefix:
-      argValue(argv, "--tigris-prefix")?.trim() ||
+      tigrisPrefixRaw?.trim() ||
       envValue(env, "TIGRIS_PREFIX") ||
       "sec-ownership",
   };
@@ -362,17 +427,25 @@ export async function runIntegrityAudit(
   }
 
   const violations = integrityViolations(report);
-  if (violations.length > 0) {
-    console.error(`integrity check failed: ${violations.join("; ")}`);
-    process.exitCode = 1;
-  }
-
   return { report, violations };
 }
 
+export async function runIntegrityCli(
+  argv: string[],
+  env: NodeJS.ProcessEnv = process.env,
+  storeOverride?: DataStore,
+): Promise<{ report: IntegrityReport; violations: string[] }> {
+  const options = parseIntegrityOptions(argv, env);
+  const result = await runIntegrityAudit(options, storeOverride);
+  if (result.violations.length > 0) {
+    console.error(`integrity check failed: ${result.violations.join("; ")}`);
+    process.exitCode = 1;
+  }
+  return result;
+}
+
 async function main(): Promise<void> {
-  const options = parseIntegrityOptions(process.argv.slice(2));
-  await runIntegrityAudit(options);
+  await runIntegrityCli(process.argv.slice(2));
 }
 
 if (require.main === module) {

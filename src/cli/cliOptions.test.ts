@@ -12,6 +12,7 @@ import {
   integrityViolations,
   parseIntegrityOptions,
   runIntegrityAudit,
+  runIntegrityCli,
   type IntegrityReport,
 } from "./secIntegrity";
 import { parseLagsOptions } from "./secLags";
@@ -104,7 +105,7 @@ describe("CLI options and public defaults", () => {
     expect(pkg.engines.node).toBe(">=22.12.0");
   });
 
-  it("sec-integrity validates --max-windows strictly as a positive integer and supports --flag=value", () => {
+  it("sec-integrity validates --max-windows, all value flags, and unknown options strictly", () => {
     const base = ["--dataset", "form345", "--round", "r1", "--store", "fs"];
 
     // Missing value at end of argv or immediately followed by another flag.
@@ -116,6 +117,28 @@ describe("CLI options and public defaults", () => {
       expect(() => parseIntegrityOptions([...base, "--max-windows", bad], {})).toThrow(/--max-windows/);
       expect(() => parseIntegrityOptions([...base, `--max-windows=${bad}`], {})).toThrow(/--max-windows/);
     }
+
+    // Missing or empty values on every value flag must fail loudly.
+    for (const flagName of [
+      "--dataset",
+      "--store",
+      "--round",
+      "--fs-root",
+      "--tigris-bucket",
+      "--tigris-endpoint",
+      "--tigris-prefix",
+    ]) {
+      expect(() => parseIntegrityOptions([...base, flagName], {})).toThrow(/requires a non-empty value/);
+      expect(() => parseIntegrityOptions([...base, `${flagName}=`], {})).toThrow(/requires a non-empty value/);
+      expect(() => parseIntegrityOptions([...base, flagName, "--run"], {})).toThrow(/requires a non-empty value/);
+    }
+
+    // Unknown options, invalid --run=..., and stray positional arguments must fail loudly.
+    expect(() => parseIntegrityOptions([...base, "--unknown"], {})).toThrow(/unknown option/);
+    expect(() => parseIntegrityOptions([...base, "--foo=bar"], {})).toThrow(/unknown option/);
+    expect(() => parseIntegrityOptions([...base, "-x"], {})).toThrow(/unknown option/);
+    expect(() => parseIntegrityOptions([...base, "--run=true"], {})).toThrow(/--run does not take a value/);
+    expect(() => parseIntegrityOptions([...base, "extra"], {})).toThrow(/unexpected argument/);
 
     expect(parseIntegrityOptions([...base, "--max-windows", "3"], {}).maxWindows).toBe(3);
     expect(parseIntegrityOptions(["--dataset=form345", "--round=r1", "--store=fs", "--max-windows=7"], {}).maxWindows).toBe(7);
@@ -242,22 +265,32 @@ describe("CLI options and public defaults", () => {
       await cleanReceipts.write("form345:2024q1", Buffer.from("{}"));
 
       process.exitCode = 0;
-      const cleanResult = await runIntegrityAudit(
-        parseIntegrityOptions(["--dataset", "form345", "--round", "r-clean", "--store", "fs", "--fs-root", cleanRoot], {}),
+      const cleanResult = await runIntegrityCli(
+        ["--dataset", "form345", "--round", "r-clean", "--store", "fs", "--fs-root", cleanRoot],
+        {},
       );
       expect(cleanResult.violations).toEqual([]);
       expect(process.exitCode).toBe(0);
 
-      // 2. Duplicate filing key + unreceipted raw window sets process.exitCode = 1.
+      // 2. Duplicate filing key + unreceipted raw window:
+      // Programmatic runIntegrityAudit() returns violations WITHOUT mutating process.exitCode.
       const badRoot = await mkdtemp(join(tmpdir(), "sec-integrity-bad-"));
       const badStore = new FileDataStore(badRoot);
       await badStore.put("raw/sec345/datasets/2024q1/dup.zip", await makeForm345Zip("15-MAR-2024", true));
 
       process.exitCode = 0;
-      const badResult = await runIntegrityAudit(
+      const programmaticBad = await runIntegrityAudit(
         parseIntegrityOptions(["--dataset", "form345", "--round", "r-bad", "--store", "fs", "--fs-root", badRoot], {}),
       );
-      expect(badResult.violations.length).toBeGreaterThanOrEqual(2);
+      expect(programmaticBad.violations.length).toBeGreaterThanOrEqual(2);
+      expect(process.exitCode).toBe(0);
+
+      // CLI entrypoint runIntegrityCli() sets process.exitCode = 1 on integrity violations.
+      const cliBad = await runIntegrityCli(
+        ["--dataset", "form345", "--round", "r-bad", "--store", "fs", "--fs-root", badRoot],
+        {},
+      );
+      expect(cliBad.violations.length).toBeGreaterThanOrEqual(2);
       expect(process.exitCode).toBe(1);
     } finally {
       process.exitCode = previousExitCode;
@@ -318,6 +351,9 @@ describe("CLI options and public defaults", () => {
 
     expect(parseDownloadArgs(["--help"]).help).toBe(true);
     expect(parseDownloadArgs(["-h"]).help).toBe(true);
+    expect(parseDownloadArgs(["--out", "-h"]).help).toBe(true);
+    expect(parseDownloadArgs(["--revision", "-h"]).help).toBe(true);
+    expect(parseDownloadArgs(["--out", "--help"]).help).toBe(true);
 
     // Reject empty / missing flag values.
     for (const badArgs of [

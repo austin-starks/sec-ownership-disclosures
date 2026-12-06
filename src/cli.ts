@@ -111,7 +111,14 @@ export function parseDownloadArgs(args: readonly string[]): DownloadCliOptions {
       rawValue = inlineValue;
     } else {
       const next = args[i + 1];
-      if (next !== undefined && !next.startsWith("--")) {
+      if (next === "-h" || next === "--help") {
+        return {
+          help: true,
+          destination: resolve("./sec-ownership-data"),
+          sqlite: false,
+        };
+      }
+      if (next !== undefined && !next.startsWith("--") && next !== "-h") {
         rawValue = next;
         i += 1;
       }

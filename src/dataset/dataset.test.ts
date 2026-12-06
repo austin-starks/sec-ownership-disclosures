@@ -724,7 +724,7 @@ describe("downloadSecOwnershipDataset", () => {
       let fileAttempts = 0;
       await downloadSecOwnershipDataset({
         destination,
-        retries: 4,
+        retries: 5,
         retryDelayMs: 10,
         fetcher: async (url) => {
           if (url.endsWith("snapshot.json")) {
@@ -763,6 +763,17 @@ describe("downloadSecOwnershipDataset", () => {
               arrayBuffer: async () => new ArrayBuffer(0),
             };
           }
+          if (fileAttempts === 4) {
+            // Large Retry-After must be capped consistently at MAX_RETRY_DELAY_MS (30_000ms).
+            return {
+              ok: false,
+              status: 503,
+              statusText: "Service Unavailable",
+              headers: new Headers({ "Retry-After": "120" }),
+              text: async () => "long pause",
+              arrayBuffer: async () => new ArrayBuffer(0),
+            };
+          }
           return fetcherFor(snapshot, body)(url);
         },
       });
@@ -770,12 +781,69 @@ describe("downloadSecOwnershipDataset", () => {
       setTimeoutSpy.mockRestore();
     }
 
-    expect(delays).toHaveLength(3);
+    expect(delays).toHaveLength(4);
     expect(delays[0]).toBe(4_000);
     expect(delays[1]).toBeGreaterThanOrEqual(4_000);
     expect(delays[1]).toBeLessThanOrEqual(7_000);
     // Attempt 2 backoff with retryDelayMs=10 is 10 * 2^2 = 40ms (jittered 30..40ms).
     expect(delays[2]).toBeLessThanOrEqual(40);
+    // Large Retry-After (120s) is capped at MAX_RETRY_DELAY_MS (30s).
+    expect(delays[3]).toBe(30_000);
+  });
+
+  it("cleans up partial files promptly even if a stalled reader hangs on cancel() and throws on releaseLock()", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "sec-dataset-cancel-hang-"));
+    const body = Buffer.from("expected-payload");
+    const snapshot = snapshotFor(body);
+    const snapshotPayload = Buffer.from(JSON.stringify(snapshot));
+
+    await expect(
+      downloadSecOwnershipDataset({
+        destination,
+        timeoutMs: 25,
+        retries: 0,
+        fetcher: async (url) => {
+          if (url.endsWith("snapshot.json")) {
+            return {
+              ok: true,
+              status: 200,
+              statusText: "OK",
+              text: async () => snapshotPayload.toString("utf8"),
+              arrayBuffer: async () =>
+                snapshotPayload.buffer.slice(
+                  snapshotPayload.byteOffset,
+                  snapshotPayload.byteOffset + snapshotPayload.byteLength,
+                ) as ArrayBuffer,
+            };
+          }
+          let sentFirst = false;
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            body: {
+              getReader: () => ({
+                read: async () => {
+                  if (!sentFirst) {
+                    sentFirst = true;
+                    return { done: false, value: new Uint8Array(Buffer.from("part")) };
+                  }
+                  return new Promise(() => undefined);
+                },
+                cancel: () => new Promise(() => undefined),
+                releaseLock: () => {
+                  throw new Error("lock already broken");
+                },
+              }),
+            },
+            text: async () => "",
+            arrayBuffer: async () => new ArrayBuffer(0),
+          };
+        },
+      }),
+    ).rejects.toThrow(/stalled/);
+
+    expect(await readdir(join(destination, "data/insider_transactions"))).toEqual([]);
   });
 });
 
@@ -1587,6 +1655,10 @@ describe("a filtered download and the database built from it", () => {
         .all();
       expect(rows).toHaveLength(5);
       expect(rows[0]).toMatchObject({ accession: "0001", shares: 100, extraTag: null });
+      expect(rows[1]).toMatchObject({ accession: "0002", shares: 200, extraTag: null });
+      expect(rows[2]).toMatchObject({ accession: "0003", shares: 300, extraTag: null });
+      // Row 3 is the second row of chunk 2 ([2, 3]) where extraTag first appears mid-chunk.
+      expect(rows[3]).toMatchObject({ accession: "0004", shares: 400, extraTag: "tag-3" });
       expect(rows[4]).toMatchObject({ accession: "0005", shares: 500, extraTag: "tag-4" });
     } finally {
       db.close();

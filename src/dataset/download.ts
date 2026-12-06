@@ -442,9 +442,19 @@ async function streamToTempFileWithInactivityTimeout(
     if (!succeeded) {
       aborted = true;
       controller.abort();
-      await reader.cancel?.().catch(() => undefined);
+      try {
+        // Fire-and-forget cancel so a stalled underlying stream cannot hang
+        // cleanup and defeat the inactivity timeout.
+        void reader.cancel?.().catch(() => undefined);
+      } catch {
+        // Best-effort cancellation on failing/mock streams.
+      }
     }
-    reader.releaseLock?.();
+    try {
+      reader.releaseLock?.();
+    } catch {
+      // Stream lock may already be released or unusable after abort/cancel.
+    }
     await pendingWrite.catch(() => undefined);
     await handle.close().catch(() => undefined);
     if (!succeeded) {
@@ -519,9 +529,13 @@ function computeBackoffDelayMs(baseDelayMs: number, attempt: number): number {
   return floor + Math.floor(Math.random() * span);
 }
 
+/**
+ * Combine exponential backoff with an optional server-supplied `Retry-After`
+ * delay, capping both consistently at `MAX_RETRY_DELAY_MS` (30s).
+ */
 function computeRetryDelayMs(baseDelayMs: number, attempt: number, retryAfterMs: number | null): number {
   const backoff = computeBackoffDelayMs(baseDelayMs, attempt);
-  return retryAfterMs !== null ? Math.max(backoff, retryAfterMs) : backoff;
+  return retryAfterMs !== null ? Math.min(MAX_RETRY_DELAY_MS, Math.max(backoff, retryAfterMs)) : backoff;
 }
 
 async function downloadWithRetry<T>(
