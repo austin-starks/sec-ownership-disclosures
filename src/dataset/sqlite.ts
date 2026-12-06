@@ -12,7 +12,9 @@
  * the package does not declare has no type, so each value keeps the type it
  * was bound with.
  */
-import { link, mkdir, mkdtemp, rm, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { link, mkdir, mkdtemp, rm, stat, statfs } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { THIRTEEN_F_FILINGS_COLUMNS, THIRTEEN_F_HOLDINGS_COLUMNS } from "../lake/holdingsTables";
@@ -28,6 +30,9 @@ import type {
 
 const DEFAULT_BUSY_TIMEOUT_MS = 5_000;
 const MAX_BUSY_TIMEOUT_MS = 2_147_483_647;
+const DEFAULT_PARQUET_ROW_CHUNK_SIZE = 50_000;
+const SQLITE_PARQUET_EXPANSION_FACTOR = 10;
+const MIN_SQLITE_ESTIMATED_BYTES = 64_000_000;
 const LINK_FALLBACK_CODES = new Set(["EEXIST", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM", "EMLINK"]);
 const RECOVERY_SUFFIXES = ["-wal", "-shm", "-journal"] as const;
 const INDEXED_COLUMNS: ReadonlyArray<readonly [column: string, suffix: string]> = [
@@ -36,6 +41,18 @@ const INDEXED_COLUMNS: ReadonlyArray<readonly [column: string, suffix: string]> 
   ["accession", "accession"],
   ["cusip", "cusip"],
 ];
+
+export interface DatasetSqlitePlan {
+  database: string;
+  estimatedBytes: number;
+  availableBytes: number;
+  enoughSpace: boolean;
+}
+
+export interface ParquetRowSlice {
+  rowStart: number;
+  rowEnd: number;
+}
 
 export interface MaterializeSecOwnershipSqliteOptions {
   datasetDirectory: string;
@@ -46,12 +63,19 @@ export interface MaterializeSecOwnershipSqliteOptions {
    * is on disk — a build that walks the full snapshot after a filtered
    * download reads a file that was never fetched and dies partway through.
    */
-  selection?: DatasetSelection;
+  selection?: DatasetSelection | undefined;
   /** SQLite busy timeout in milliseconds when refreshing an existing database (default: 5000). */
-  busyTimeoutMs?: number;
+  busyTimeoutMs?: number | undefined;
+  /** Verify on-disk Parquet SHA-256 digests against snapshot.json before reading (default: true when reading from disk). */
+  verifyChecksums?: boolean | undefined;
+  /** Maximum rows decoded per Parquet slice to bound V8 heap usage (default: 50_000). */
+  rowChunkSize?: number | undefined;
   /** Overridable for tests, so the suite never needs a real Parquet file. */
-  readParquetFile?: (path: string) => Promise<readonly Record<string, unknown>[]>;
-  onProgress?: (message: string) => void;
+  readParquetFile?: ((path: string) => Promise<readonly Record<string, unknown>[]>) | undefined;
+  /** Overridable chunked Parquet reader for tests or custom pipelines. */
+  readParquetChunks?: ((path: string, chunkSize: number) => AsyncIterable<readonly Record<string, unknown>[]>) | undefined;
+  onPlan?: ((plan: DatasetSqlitePlan) => void) | undefined;
+  onProgress?: ((message: string) => void) | undefined;
 }
 
 export interface MaterializedSecOwnershipSqlite {
@@ -160,13 +184,149 @@ function bindable(
   return JSON.stringify(value);
 }
 
-async function defaultReadParquetFile(path: string): Promise<readonly Record<string, unknown>[]> {
-  const [{ asyncBufferFromFile, parquetReadObjects }, { compressors }] = await Promise.all([
+/**
+ * Plan bounded `[rowStart, rowEnd)` slices for a Parquet file so large 10M+ row
+ * shards never materialize all rows into V8 heap at once. Aligns slice
+ * boundaries to Parquet row groups when metadata matches `numRows` so no slice
+ * decodes across two row groups unnecessarily.
+ */
+export function planParquetRowSlices(
+  numRows: bigint,
+  rowGroups: readonly { num_rows: bigint }[],
+  chunkSize: number = DEFAULT_PARQUET_ROW_CHUNK_SIZE,
+): ParquetRowSlice[] {
+  if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) {
+    throw new Error(`rowChunkSize must be a positive safe integer, got ${chunkSize}`);
+  }
+  if (numRows < 0n || numRows > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error(`Parquet num_rows out of safe range: ${numRows.toString()}`);
+  }
+  const totalRows = Number(numRows);
+  if (totalRows === 0) return [];
+
+  let groupSum = 0n;
+  let groupsValid = rowGroups.length > 0;
+  for (const group of rowGroups) {
+    if (group.num_rows < 0n) {
+      groupsValid = false;
+      break;
+    }
+    groupSum += group.num_rows;
+  }
+
+  const slices: ParquetRowSlice[] = [];
+  if (groupsValid && groupSum === numRows) {
+    let groupStart = 0;
+    for (const group of rowGroups) {
+      const groupRows = Number(group.num_rows);
+      const groupEnd = groupStart + groupRows;
+      for (let start = groupStart; start < groupEnd; start += chunkSize) {
+        slices.push({ rowStart: start, rowEnd: Math.min(start + chunkSize, groupEnd) });
+      }
+      groupStart = groupEnd;
+    }
+    return slices;
+  }
+
+  for (let start = 0; start < totalRows; start += chunkSize) {
+    slices.push({ rowStart: start, rowEnd: Math.min(start + chunkSize, totalRows) });
+  }
+  return slices;
+}
+
+async function* defaultReadParquetChunks(
+  path: string,
+  chunkSize: number,
+): AsyncGenerator<readonly Record<string, unknown>[]> {
+  const [{ asyncBufferFromFile, parquetMetadataAsync, parquetReadObjects }, { compressors }] = await Promise.all([
     import("hyparquet/src/node.js"),
     import("hyparquet-compressors"),
   ]);
   const file = await asyncBufferFromFile(path);
-  return (await parquetReadObjects({ file, compressors })) as Record<string, unknown>[];
+  const metadata = await parquetMetadataAsync(file);
+  const slices = planParquetRowSlices(metadata.num_rows, metadata.row_groups, chunkSize);
+  for (const { rowStart, rowEnd } of slices) {
+    const chunk = (await parquetReadObjects({
+      file,
+      metadata,
+      compressors,
+      rowStart,
+      rowEnd,
+    })) as Record<string, unknown>[];
+    if (chunk.length > 0) {
+      yield chunk;
+    }
+  }
+}
+
+async function* chunksFromReadParquetFile(
+  readParquetFile: (path: string) => Promise<readonly Record<string, unknown>[]>,
+  path: string,
+  chunkSize: number,
+): AsyncGenerator<readonly Record<string, unknown>[]> {
+  const allRows = await readParquetFile(path);
+  for (let start = 0; start < allRows.length; start += chunkSize) {
+    yield allRows.slice(start, start + chunkSize);
+  }
+}
+
+async function sha256File(path: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) {
+    hash.update(chunk as Buffer);
+  }
+  return hash.digest("hex");
+}
+
+async function availableBytes(path: string): Promise<number> {
+  const stats = await statfs(path, { bigint: true });
+  const bytes = stats.bavail * stats.bsize;
+  return bytes > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(bytes);
+}
+
+/**
+ * Estimate the SQLite database bytes needed for the selected Parquet shards,
+ * accounting for Parquet-to-SQLite decompression and B-tree index expansion.
+ */
+export function estimateSecOwnershipSqliteBytes(
+  snapshot: SecOwnershipDatasetSnapshot,
+  selection: DatasetSelection = {},
+): number {
+  const parquetBytes = selectDatasetFiles(snapshot, selection).reduce((sum, entry) => sum + entry.file.size, 0);
+  return Math.max(MIN_SQLITE_ESTIMATED_BYTES, parquetBytes * SQLITE_PARQUET_EXPANSION_FACTOR);
+}
+
+/**
+ * Preflight disk space before staging or refreshing a SQLite database.
+ * Refreshing an existing database requires space for both the staged database
+ * and the destination journal/WAL copy while the replacement transaction runs.
+ */
+export async function secOwnershipSqlitePlan(
+  databasePath: string,
+  snapshot: SecOwnershipDatasetSnapshot,
+  selection: DatasetSelection = {},
+): Promise<DatasetSqlitePlan> {
+  const database = resolve(databasePath);
+  await mkdir(dirname(database), { recursive: true });
+  const stagedBytes = estimateSecOwnershipSqliteBytes(snapshot, selection);
+  const existingBytes = (await statIfPresent(database))?.size ?? 0;
+  const estimatedBytes = existingBytes > 0 ? stagedBytes + Math.max(stagedBytes, existingBytes) : stagedBytes;
+  const freeBytes = await availableBytes(dirname(database));
+  return {
+    database,
+    estimatedBytes,
+    availableBytes: freeBytes,
+    enoughSpace: freeBytes >= estimatedBytes,
+  };
+}
+
+function assertEnoughSqliteSpace(plan: DatasetSqlitePlan): void {
+  if (!plan.enoughSpace) {
+    throw new Error(
+      `Insufficient disk space for SQLite: ${plan.estimatedBytes} bytes estimated, ` +
+        `${plan.availableBytes} bytes available`,
+    );
+  }
 }
 
 function resolveInsideDirectory(rootDirectory: string, relativePath: string): string {
@@ -320,16 +480,36 @@ export async function materializeSecOwnershipSqlite(
   const { DatabaseSync } = await import("node:sqlite");
   const datasetDirectory = resolve(options.datasetDirectory);
   const database = resolve(options.databasePath);
-  const readParquet = options.readParquetFile ?? defaultReadParquetFile;
+  const selection = options.selection ?? {};
   const busyTimeoutMs = options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS;
   if (!Number.isInteger(busyTimeoutMs) || busyTimeoutMs < 0 || busyTimeoutMs > MAX_BUSY_TIMEOUT_MS) {
     throw new Error(`busyTimeoutMs must be an integer between 0 and ${MAX_BUSY_TIMEOUT_MS}, got ${busyTimeoutMs}`);
+  }
+  const rowChunkSize = options.rowChunkSize ?? DEFAULT_PARQUET_ROW_CHUNK_SIZE;
+  if (!Number.isSafeInteger(rowChunkSize) || rowChunkSize <= 0) {
+    throw new Error(`rowChunkSize must be a positive safe integer, got ${rowChunkSize}`);
+  }
+  const verifyChecksums =
+    options.verifyChecksums ?? (options.readParquetFile === undefined && options.readParquetChunks === undefined);
+  const readParquetChunks: (path: string, chunkSize: number) => AsyncIterable<readonly Record<string, unknown>[]> =
+    options.readParquetChunks ??
+    (options.readParquetFile
+      ? (path, chunkSize) => chunksFromReadParquetFile(options.readParquetFile!, path, chunkSize)
+      : defaultReadParquetChunks);
+
+  const selected = selectDatasetFiles(options.snapshot, selection);
+  for (const entry of selected) {
+    resolveInsideDirectory(datasetDirectory, entry.file.publicPath);
   }
 
   await mkdir(dirname(database), { recursive: true });
   if (!(await statIfPresent(database)) && (await hasOrphanedRecoveryFiles(database))) {
     throw new Error(`SQLite recovery files exist without their database at ${database}`);
   }
+
+  const sqlitePlan = await secOwnershipSqlitePlan(database, options.snapshot, selection);
+  options.onPlan?.(sqlitePlan);
+  assertEnoughSqliteSpace(sqlitePlan);
 
   // Build in a private staging directory beside the target so long Parquet reads
   // never hold a writer lock on an existing database or leave partial files behind.
@@ -344,7 +524,6 @@ export async function materializeSecOwnershipSqlite(
       db.exec("PRAGMA journal_mode = WAL");
       db.exec("PRAGMA synchronous = OFF");
 
-      const selected = selectDatasetFiles(options.snapshot, options.selection ?? {});
       const byTable = new Map<SecOwnershipTable, DatasetFile[]>();
       for (const entry of selected) {
         const bucket = byTable.get(entry.table) ?? [];
@@ -365,46 +544,72 @@ export async function materializeSecOwnershipSqlite(
 
         for (const file of files) {
           const parquetPath = resolveInsideDirectory(datasetDirectory, file.publicPath);
-          const parquetRows = await readParquet(parquetPath);
-          const first = parquetRows[0];
-          if (!first) continue;
-
-          // Every row of one Parquet file has the same keys; a later year may add one.
-          const added = Object.keys(first).filter((key) => !columns.includes(key));
-          if (added.length > 0) {
-            for (const column of added) {
-              db.exec(`ALTER TABLE ${quote(table)} ADD COLUMN ${columnDefinition(table, column)}`);
-            }
-            columns.push(...added);
-            lakeTypes = columns.map((column) => lakeTypeOf(table, column));
-            insert = null;
-          }
-          if (!insert) {
-            insert = db.prepare(
-              `INSERT INTO ${quote(table)} (${columns.map(quote).join(", ")}) ` +
-                `VALUES (${columns.map(() => "?").join(", ")})`
-            );
-          }
-
-          db.exec("BEGIN");
-          try {
-            for (const row of parquetRows) {
-              const stored = storedRow(table, row);
-              insert.run(
-                ...columns.map((column, index) => bindable(stored[column], lakeTypes[index], `${table}.${column}`)),
+          if (verifyChecksums) {
+            const actualSha256 = await sha256File(parquetPath);
+            if (actualSha256 !== file.sha256) {
+              throw new Error(
+                `${file.publicPath} checksum mismatch: expected ${file.sha256}, received ${actualSha256}`,
               );
             }
-            db.exec("COMMIT");
-          } catch (error) {
-            try {
-              db.exec("ROLLBACK");
-            } catch {
-              // No active transaction left to roll back.
-            }
-            throw error;
           }
-          rows += parquetRows.length;
-          options.onProgress?.(`${table}: ${rows.toLocaleString("en-US")} rows`);
+
+          for await (const parquetRows of readParquetChunks(parquetPath, rowChunkSize)) {
+            const first = parquetRows[0];
+            if (!first) continue;
+
+            // Every row of one Parquet file has the same keys; a later year may add one.
+            const added = Object.keys(first).filter((key) => !columns.includes(key));
+            if (added.length > 0) {
+              for (const column of added) {
+                db.exec(`ALTER TABLE ${quote(table)} ADD COLUMN ${columnDefinition(table, column)}`);
+              }
+              columns.push(...added);
+              lakeTypes = columns.map((column) => lakeTypeOf(table, column));
+              insert = null;
+            }
+            if (!insert) {
+              insert = db.prepare(
+                `INSERT INTO ${quote(table)} (${columns.map(quote).join(", ")}) ` +
+                  `VALUES (${columns.map(() => "?").join(", ")})`
+              );
+            }
+
+            db.exec("BEGIN");
+            try {
+              for (const row of parquetRows) {
+                const stored = storedRow(table, row);
+                insert.run(
+                  ...columns.map((column, index) => bindable(stored[column], lakeTypes[index], `${table}.${column}`)),
+                );
+              }
+              db.exec("COMMIT");
+            } catch (error) {
+              try {
+                db.exec("ROLLBACK");
+              } catch {
+                // No active transaction left to roll back.
+              }
+              throw error;
+            }
+            rows += parquetRows.length;
+            options.onProgress?.(`${table}: ${rows.toLocaleString("en-US")} rows`);
+          }
+        }
+
+        const tableEntry = options.snapshot.tables[table];
+        if (tableEntry) {
+          const totalTableFiles = tableEntry.manifests.reduce((sum, manifest) => sum + manifest.files.length, 0);
+          if (files.length === totalTableFiles) {
+            if (rows !== tableEntry.rows) {
+              throw new Error(
+                `${table} row count mismatch: snapshot declares ${tableEntry.rows}, Parquet contains ${rows}`,
+              );
+            }
+          } else if (rows > tableEntry.rows) {
+            throw new Error(
+              `${table} row count mismatch: selected Parquet contains ${rows}, exceeding snapshot table total ${tableEntry.rows}`,
+            );
+          }
         }
 
         // The indexes every question starts from: who filed, about which issuer,

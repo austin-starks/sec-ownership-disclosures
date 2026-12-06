@@ -8,7 +8,13 @@ import {
   parseSecOwnershipDatasetSnapshot,
   selectDatasetFiles,
 } from "./download";
-import { materializeSecOwnershipSqlite } from "./sqlite";
+import {
+  estimateSecOwnershipSqliteBytes,
+  materializeSecOwnershipSqlite,
+  planParquetRowSlices,
+  secOwnershipSqlitePlan,
+  type DatasetSqlitePlan,
+} from "./sqlite";
 
 const TRANSACTIONS = [
   {
@@ -33,15 +39,15 @@ const TRANSACTIONS = [
   },
 ];
 
-function snapshotFor(body: Buffer) {
+function snapshotFor(body: Buffer, rowCount: number = TRANSACTIONS.length) {
   return {
     schemaVersion: 1,
     dataset: "austin-starks/sec-ownership-disclosures",
     generatedAt: "2026-09-23T00:00:00.000Z",
-    totals: { insider_transactions: TRANSACTIONS.length },
+    totals: { insider_transactions: rowCount },
     tables: {
       insider_transactions: {
-        rows: TRANSACTIONS.length,
+        rows: rowCount,
         years: [2024],
         manifests: [
           {
@@ -536,6 +542,241 @@ describe("downloadSecOwnershipDataset", () => {
     expect(Math.max(...delays)).toBeLessThanOrEqual(30_000);
     expect(Math.max(...delays)).toBeGreaterThanOrEqual(15_000);
   });
+
+  it("streams shards directly to a temp file on disk and atomically renames after SHA-256 verification", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "sec-dataset-stream-disk-"));
+    const chunks = [
+      Buffer.from("shard-part-1-"),
+      Buffer.from("shard-part-2-"),
+      Buffer.from("shard-part-3"),
+    ];
+    const fullBody = Buffer.concat(chunks);
+    const snapshot = snapshotFor(fullBody);
+    const snapshotPayload = Buffer.from(JSON.stringify(snapshot));
+    let sawPartialDuringStream = false;
+
+    const result = await downloadSecOwnershipDataset({
+      destination,
+      fetcher: async (url) => {
+        if (url.endsWith("snapshot.json")) {
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            text: async () => snapshotPayload.toString("utf8"),
+            arrayBuffer: async () =>
+              snapshotPayload.buffer.slice(
+                snapshotPayload.byteOffset,
+                snapshotPayload.byteOffset + snapshotPayload.byteLength,
+              ) as ArrayBuffer,
+          };
+        }
+        let index = 0;
+        const body = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            if (index === 2) {
+              // By chunk 3, earlier chunks have already been flushed to the temp file on disk.
+              const entries = await readdir(join(destination, "data/insider_transactions"));
+              sawPartialDuringStream = entries.some((entry) => entry.includes(".partial-"));
+            }
+            if (index >= chunks.length) {
+              controller.close();
+              return;
+            }
+            controller.enqueue(new Uint8Array(chunks[index]!));
+            index += 1;
+          },
+        });
+        return {
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          body,
+          text: async () => {
+            throw new Error("should stream");
+          },
+          arrayBuffer: async () => {
+            throw new Error("should stream");
+          },
+        };
+      },
+    });
+
+    expect(sawPartialDuringStream).toBe(true);
+    expect(result.downloadedFiles).toBe(1);
+    expect(result.bytes).toBe(fullBody.byteLength);
+    expect(await readdir(join(destination, "data/insider_transactions"))).toEqual(["2024.parquet"]);
+    expect(await readFile(join(destination, "data/insider_transactions/2024.parquet"))).toEqual(fullBody);
+  });
+
+  it("rejects streamed SHA-256 and truncated-size mismatches without retrying or leaving partial files", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "sec-dataset-stream-sha-"));
+    const expected = Buffer.from("expected-content");
+    const snapshot = snapshotFor(expected);
+    const snapshotPayload = Buffer.from(JSON.stringify(snapshot));
+    let attempts = 0;
+
+    await expect(
+      downloadSecOwnershipDataset({
+        destination,
+        retries: 3,
+        retryDelayMs: 1,
+        fetcher: async (url) => {
+          if (url.endsWith("snapshot.json")) {
+            return {
+              ok: true,
+              status: 200,
+              statusText: "OK",
+              text: async () => snapshotPayload.toString("utf8"),
+              arrayBuffer: async () =>
+                snapshotPayload.buffer.slice(
+                  snapshotPayload.byteOffset,
+                  snapshotPayload.byteOffset + snapshotPayload.byteLength,
+                ) as ArrayBuffer,
+            };
+          }
+          attempts += 1;
+          // Exact same byte length, different bytes -> triggers incremental SHA-256 mismatch.
+          const tampered = Buffer.from("tampered-content");
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array(tampered.subarray(0, 8)));
+              controller.enqueue(new Uint8Array(tampered.subarray(8)));
+              controller.close();
+            },
+          });
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            body,
+            text: async () => "",
+            arrayBuffer: async () => new ArrayBuffer(0),
+          };
+        },
+      }),
+    ).rejects.toThrow(/sha256 .* does not match the snapshot/);
+
+    expect(attempts).toBe(1);
+    expect(await readdir(join(destination, "data/insider_transactions"))).toEqual([]);
+
+    // Also reject a stream shorter than the snapshot's declared size.
+    let truncatedAttempts = 0;
+    await expect(
+      downloadSecOwnershipDataset({
+        destination,
+        retries: 3,
+        retryDelayMs: 1,
+        fetcher: async (url) => {
+          if (url.endsWith("snapshot.json")) {
+            return {
+              ok: true,
+              status: 200,
+              statusText: "OK",
+              text: async () => snapshotPayload.toString("utf8"),
+              arrayBuffer: async () =>
+                snapshotPayload.buffer.slice(
+                  snapshotPayload.byteOffset,
+                  snapshotPayload.byteOffset + snapshotPayload.byteLength,
+                ) as ArrayBuffer,
+            };
+          }
+          truncatedAttempts += 1;
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array(Buffer.from("short")));
+              controller.close();
+            },
+          });
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            body,
+            text: async () => "",
+            arrayBuffer: async () => new ArrayBuffer(0),
+          };
+        },
+      }),
+    ).rejects.toThrow(/size 5 does not match the snapshot's 16/);
+
+    expect(truncatedAttempts).toBe(1);
+    expect(await readdir(join(destination, "data/insider_transactions"))).toEqual([]);
+  });
+
+  it("honors Retry-After headers (seconds and HTTP-date) on HTTP 429 and 503 and ignores malformed numeric values", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "sec-dataset-retry-after-"));
+    const body = Buffer.from("parquet-bytes");
+    const snapshot = snapshotFor(body);
+    const delays: number[] = [];
+    const originalSetTimeout = globalThis.setTimeout;
+    const setTimeoutSpy = jest
+      .spyOn(globalThis, "setTimeout")
+      .mockImplementation(((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+        if (typeof ms === "number" && ms > 0 && ms < 120_000) {
+          delays.push(ms);
+          return originalSetTimeout(fn, 0, ...args);
+        }
+        return originalSetTimeout(fn, ms, ...args);
+      }) as typeof setTimeout);
+
+    try {
+      let fileAttempts = 0;
+      await downloadSecOwnershipDataset({
+        destination,
+        retries: 4,
+        retryDelayMs: 10,
+        fetcher: async (url) => {
+          if (url.endsWith("snapshot.json")) {
+            return fetcherFor(snapshot, body)(url);
+          }
+          fileAttempts += 1;
+          if (fileAttempts === 1) {
+            return {
+              ok: false,
+              status: 429,
+              statusText: "Too Many Requests",
+              headers: new Headers({ "Retry-After": "4" }),
+              text: async () => "rate limited",
+              arrayBuffer: async () => new ArrayBuffer(0),
+            };
+          }
+          if (fileAttempts === 2) {
+            const futureDate = new Date(Date.now() + 6_000).toUTCString();
+            return {
+              ok: false,
+              status: 503,
+              statusText: "Service Unavailable",
+              headers: new Headers({ "Retry-After": futureDate }),
+              text: async () => "busy",
+              arrayBuffer: async () => new ArrayBuffer(0),
+            };
+          }
+          if (fileAttempts === 3) {
+            // Malformed negative value must be ignored (fall back to small backoff, not Date.parse).
+            return {
+              ok: false,
+              status: 429,
+              statusText: "Too Many Requests",
+              headers: new Headers({ "Retry-After": "-5" }),
+              text: async () => "bad header",
+              arrayBuffer: async () => new ArrayBuffer(0),
+            };
+          }
+          return fetcherFor(snapshot, body)(url);
+        },
+      });
+    } finally {
+      setTimeoutSpy.mockRestore();
+    }
+
+    expect(delays).toHaveLength(3);
+    expect(delays[0]).toBe(4_000);
+    expect(delays[1]).toBeGreaterThanOrEqual(4_000);
+    expect(delays[1]).toBeLessThanOrEqual(7_000);
+    // Attempt 2 backoff with retryDelayMs=10 is 10 * 2^2 = 40ms (jittered 30..40ms).
+    expect(delays[2]).toBeLessThanOrEqual(40);
+  });
 });
 
 describe("materializeSecOwnershipSqlite", () => {
@@ -902,7 +1143,7 @@ describe("a filtered download and the database built from it", () => {
     const built = await materializeSecOwnershipSqlite({
       datasetDirectory,
       databasePath: join(datasetDirectory, "out.db"),
-      snapshot: snapshotFor(Buffer.from("empty")) as never,
+      snapshot: snapshotFor(Buffer.from("empty"), 0) as never,
       readParquetFile: async () => [],
     });
 
@@ -1032,7 +1273,7 @@ describe("a filtered download and the database built from it", () => {
       await materializeSecOwnershipSqlite({
         datasetDirectory,
         databasePath,
-        snapshot,
+        snapshot: snapshotFor(Buffer.from("stub"), updatedTransactions.length) as never,
         readParquetFile: async () => updatedTransactions,
       });
 
@@ -1173,5 +1414,225 @@ describe("a filtered download and the database built from it", () => {
     } finally {
       db.close();
     }
+  });
+
+  it("preflights SQLite disk space (including refresh headroom) and rejects insufficient space before staging", async () => {
+    const datasetDirectory = await mkdtemp(join(tmpdir(), "sec-sqlite-space-"));
+    const databasePath = join(datasetDirectory, "out.db");
+    const smallSnapshot = snapshotFor(Buffer.from("stub")) as never;
+
+    expect(estimateSecOwnershipSqliteBytes(smallSnapshot)).toBe(64_000_000);
+    const freshPlan = await secOwnershipSqlitePlan(databasePath, smallSnapshot);
+    expect(freshPlan.enoughSpace).toBe(true);
+    expect(freshPlan.estimatedBytes).toBe(64_000_000);
+
+    // Once a database already exists, refresh headroom doubles the budget (staged + journal/copy).
+    await writeFile(databasePath, Buffer.alloc(1024));
+    const refreshPlan = await secOwnershipSqlitePlan(databasePath, smallSnapshot);
+    expect(refreshPlan.estimatedBytes).toBe(128_000_000);
+
+    // Huge snapshot exceeding available disk space fails preflight before reading Parquet.
+    const hugeSnapshot = {
+      ...snapshotFor(Buffer.from("x")),
+      tables: {
+        insider_transactions: {
+          rows: 2,
+          years: [2024],
+          manifests: [
+            {
+              year: 2024,
+              files: [
+                {
+                  publicPath: "data/insider_transactions/2024.parquet",
+                  size: 100_000_000_000_000,
+                  sha256: "a".repeat(64),
+                },
+              ],
+            },
+          ],
+        },
+      },
+    } as never;
+
+    let readCalled = false;
+    let observedPlan: DatasetSqlitePlan | null = null;
+    await expect(
+      materializeSecOwnershipSqlite({
+        datasetDirectory,
+        databasePath: join(datasetDirectory, "huge.db"),
+        snapshot: hugeSnapshot,
+        onPlan: (plan) => {
+          observedPlan = plan;
+        },
+        readParquetFile: async () => {
+          readCalled = true;
+          return TRANSACTIONS;
+        },
+      }),
+    ).rejects.toThrow(/Insufficient disk space for SQLite/);
+
+    expect(readCalled).toBe(false);
+    expect(observedPlan).not.toBeNull();
+    expect((observedPlan as DatasetSqlitePlan | null)?.enoughSpace).toBe(false);
+  });
+
+  it("verifies on-disk Parquet SHA-256 checksums before importing into SQLite", async () => {
+    const datasetDirectory = await mkdtemp(join(tmpdir(), "sec-sqlite-sha-"));
+    const databasePath = join(datasetDirectory, "out.db");
+    const shardBytes = Buffer.from("valid-parquet-bytes");
+    await mkdir(join(datasetDirectory, "data/insider_transactions"), { recursive: true });
+    await writeFile(join(datasetDirectory, "data/insider_transactions/2024.parquet"), shardBytes);
+
+    const validSnapshot = snapshotFor(shardBytes) as never;
+    const built = await materializeSecOwnershipSqlite({
+      datasetDirectory,
+      databasePath,
+      snapshot: validSnapshot,
+      verifyChecksums: true,
+      readParquetFile: async () => TRANSACTIONS,
+    });
+    expect(built.tables).toEqual([{ table: "insider_transactions", rows: 2 }]);
+
+    // Corrupt the on-disk Parquet file: import must fail BEFORE reading Parquet and leave existing DB intact.
+    await writeFile(join(datasetDirectory, "data/insider_transactions/2024.parquet"), Buffer.from("corrupted-bytes"));
+    let readCalled = false;
+    await expect(
+      materializeSecOwnershipSqlite({
+        datasetDirectory,
+        databasePath,
+        snapshot: validSnapshot,
+        verifyChecksums: true,
+        readParquetFile: async () => {
+          readCalled = true;
+          return TRANSACTIONS;
+        },
+      }),
+    ).rejects.toThrow(/checksum mismatch/);
+    expect(readCalled).toBe(false);
+
+    // Default reader path (no custom reader) also enforces checksum verification before hyparquet reads the file.
+    await expect(
+      materializeSecOwnershipSqlite({
+        datasetDirectory,
+        databasePath: join(datasetDirectory, "default-reader.db"),
+        snapshot: validSnapshot,
+      }),
+    ).rejects.toThrow(/checksum mismatch/);
+  });
+
+  it("plans bounded row-group-aligned Parquet slices and imports chunks incrementally", async () => {
+    expect(planParquetRowSlices(0n, [], 100)).toEqual([]);
+    expect(
+      planParquetRowSlices(250n, [{ num_rows: 100n }, { num_rows: 150n }], 60),
+    ).toEqual([
+      { rowStart: 0, rowEnd: 60 },
+      { rowStart: 60, rowEnd: 100 },
+      { rowStart: 100, rowEnd: 160 },
+      { rowStart: 160, rowEnd: 220 },
+      { rowStart: 220, rowEnd: 250 },
+    ]);
+    // Falls back to plain bounded slices if row-group totals do not match num_rows.
+    expect(planParquetRowSlices(125n, [{ num_rows: 50n }], 50)).toEqual([
+      { rowStart: 0, rowEnd: 50 },
+      { rowStart: 50, rowEnd: 100 },
+      { rowStart: 100, rowEnd: 125 },
+    ]);
+    expect(() => planParquetRowSlices(10n, [], 0)).toThrow(/rowChunkSize/);
+    expect(() => planParquetRowSlices(-1n, [], 10)).toThrow(/num_rows/);
+
+    const datasetDirectory = await mkdtemp(join(tmpdir(), "sec-sqlite-chunked-"));
+    const databasePath = join(datasetDirectory, "out.db");
+    const fiveRows = Array.from({ length: 5 }, (_, index) => ({
+      accession: `000${index + 1}`,
+      rowKind: "nonderiv",
+      rowSk: "1",
+      issuerCik: "320193",
+      issuerTicker: "AAPL",
+      availableAt: `2024-02-0${index + 1}T21:00:00.000Z`,
+      transactionCode: "P",
+      shares: (index + 1) * 100,
+      ...(index >= 3 ? { extraTag: `tag-${index}` } : {}),
+    }));
+    const chunkSizesSeen: number[] = [];
+    const progressMessages: string[] = [];
+
+    const built = await materializeSecOwnershipSqlite({
+      datasetDirectory,
+      databasePath,
+      snapshot: snapshotFor(Buffer.from("stub"), fiveRows.length) as never,
+      rowChunkSize: 2,
+      onProgress: (message) => progressMessages.push(message),
+      readParquetChunks: async function* (_path, chunkSize) {
+        for (let start = 0; start < fiveRows.length; start += chunkSize) {
+          const slice = fiveRows.slice(start, start + chunkSize);
+          chunkSizesSeen.push(slice.length);
+          yield slice;
+        }
+      },
+    });
+
+    expect(chunkSizesSeen).toEqual([2, 2, 1]);
+    expect(progressMessages).toEqual([
+      "insider_transactions: 2 rows",
+      "insider_transactions: 4 rows",
+      "insider_transactions: 5 rows",
+    ]);
+    expect(built.tables).toEqual([{ table: "insider_transactions", rows: 5 }]);
+
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(built.database, { readOnly: true });
+    try {
+      const rows = db
+        .prepare("SELECT accession, shares, extraTag FROM insider_transactions ORDER BY accession")
+        .all();
+      expect(rows).toHaveLength(5);
+      expect(rows[0]).toMatchObject({ accession: "0001", shares: 100, extraTag: null });
+      expect(rows[4]).toMatchObject({ accession: "0005", shares: 500, extraTag: "tag-4" });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("rejects imported table row-count mismatches before committing or swapping the SQLite DB", async () => {
+    const datasetDirectory = await mkdtemp(join(tmpdir(), "sec-sqlite-rowcount-"));
+    const databasePath = join(datasetDirectory, "out.db");
+    const initialSnapshot = snapshotFor(Buffer.from("stub"), 2) as never;
+
+    await materializeSecOwnershipSqlite({
+      datasetDirectory,
+      databasePath,
+      snapshot: initialSnapshot,
+      readParquetFile: async () => TRANSACTIONS,
+    });
+
+    // Under-count (1 row vs 2 declared) must fail and leave existing DB untouched.
+    await expect(
+      materializeSecOwnershipSqlite({
+        datasetDirectory,
+        databasePath,
+        snapshot: initialSnapshot,
+        readParquetFile: async () => [TRANSACTIONS[0]!],
+      }),
+    ).rejects.toThrow(/insider_transactions row count mismatch: snapshot declares 2, Parquet contains 1/);
+
+    // Over-count (3 rows vs 2 declared) must fail and leave existing DB untouched.
+    await expect(
+      materializeSecOwnershipSqlite({
+        datasetDirectory,
+        databasePath,
+        snapshot: initialSnapshot,
+        readParquetFile: async () => [...TRANSACTIONS, TRANSACTIONS[0]!],
+      }),
+    ).rejects.toThrow(/insider_transactions row count mismatch: snapshot declares 2, Parquet contains 3/);
+
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(databasePath, { readOnly: true });
+    try {
+      expect(db.prepare("SELECT COUNT(*) AS n FROM insider_transactions").get()).toMatchObject({ n: 2 });
+    } finally {
+      db.close();
+    }
+    const entries = await readdir(datasetDirectory);
+    expect(entries.filter((entry) => entry.includes(".partial-"))).toEqual([]);
   });
 });

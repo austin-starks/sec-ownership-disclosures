@@ -38,32 +38,147 @@ const USAGE = `sec-ownership-disclosures
     npx sec-lags --round <round>
 `;
 
-function flag(name: string): string | undefined {
-  const index = process.argv.indexOf(`--${name}`);
-  if (index < 0) return undefined;
-  const next = process.argv[index + 1];
-  return next && !next.startsWith("--") ? next : "";
+export interface DownloadCliOptions {
+  help: boolean;
+  destination: string;
+  table?: SecOwnershipTable | undefined;
+  year?: number | undefined;
+  revision?: string | undefined;
+  sqlite: boolean;
+  sqlitePath?: string | undefined;
 }
 
-function has(name: string): boolean {
-  return process.argv.includes(`--${name}`);
-}
+const VALUE_FLAGS = new Set(["--out", "--table", "--year", "--revision"]);
 
-async function download(): Promise<void> {
-  const destination = resolve(flag("out") || "./sec-ownership-data");
-  const table = flag("table") as SecOwnershipTable | undefined;
-  if (table && !(SEC_OWNERSHIP_DATASET_TABLES as readonly string[]).includes(table)) {
-    throw new Error(`--table must be one of: ${SEC_OWNERSHIP_DATASET_TABLES.join(", ")}`);
+function requireFlagValue(flagName: string, rawValue: string | undefined): string {
+  if (rawValue === undefined || rawValue.trim() === "") {
+    throw new Error(`${flagName} requires a non-empty value`);
   }
-  const yearText = flag("year");
-  const year = yearText ? Number(yearText) : undefined;
-  if (yearText && !Number.isInteger(year)) throw new Error("--year must be a four-digit year");
+  return rawValue;
+}
+
+export function parseDownloadArgs(args: readonly string[]): DownloadCliOptions {
+  let outRaw: string | undefined;
+  let tableRaw: string | undefined;
+  let yearRaw: string | undefined;
+  let revisionRaw: string | undefined;
+  let sqlite = false;
+  let sqlitePathRaw: string | undefined;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    if (token === undefined) continue;
+
+    if (token === "--help" || token === "-h") {
+      return {
+        help: true,
+        destination: resolve("./sec-ownership-data"),
+        sqlite: false,
+      };
+    }
+
+    if (!token.startsWith("-")) {
+      throw new Error(`unexpected argument: ${token}`);
+    }
+
+    const eqIndex = token.indexOf("=");
+    const flagName = eqIndex >= 0 ? token.slice(0, eqIndex) : token;
+    const inlineValue = eqIndex >= 0 ? token.slice(eqIndex + 1) : undefined;
+
+    if (flagName === "--sqlite") {
+      sqlite = true;
+      if (inlineValue !== undefined) {
+        sqlitePathRaw = requireFlagValue("--sqlite", inlineValue);
+      } else {
+        const next = args[i + 1];
+        if (next !== undefined && !next.startsWith("-")) {
+          if (next.trim() === "") {
+            throw new Error("--sqlite requires a non-empty path");
+          }
+          sqlitePathRaw = next;
+          i += 1;
+        }
+      }
+      continue;
+    }
+
+    if (!VALUE_FLAGS.has(flagName)) {
+      throw new Error(`unknown option: ${flagName}`);
+    }
+
+    let rawValue: string | undefined;
+    if (inlineValue !== undefined) {
+      rawValue = inlineValue;
+    } else {
+      const next = args[i + 1];
+      if (next !== undefined && !next.startsWith("--")) {
+        rawValue = next;
+        i += 1;
+      }
+    }
+    const value = requireFlagValue(flagName, rawValue);
+    switch (flagName) {
+      case "--out":
+        outRaw = value;
+        break;
+      case "--table":
+        tableRaw = value;
+        break;
+      case "--year":
+        yearRaw = value;
+        break;
+      case "--revision":
+        revisionRaw = value;
+        break;
+    }
+  }
+
+  let table: SecOwnershipTable | undefined;
+  if (tableRaw !== undefined) {
+    if (!(SEC_OWNERSHIP_DATASET_TABLES as readonly string[]).includes(tableRaw)) {
+      throw new Error(`--table must be one of: ${SEC_OWNERSHIP_DATASET_TABLES.join(", ")}`);
+    }
+    table = tableRaw as SecOwnershipTable;
+  }
+
+  let year: number | undefined;
+  if (yearRaw !== undefined) {
+    if (!/^\d{4}$/.test(yearRaw)) {
+      throw new Error(`--year must be a four-digit year (1900-9999), got "${yearRaw}"`);
+    }
+    const parsedYear = Number(yearRaw);
+    if (!Number.isInteger(parsedYear) || parsedYear < 1900 || parsedYear > 9999) {
+      throw new Error(`--year must be a four-digit year (1900-9999), got "${yearRaw}"`);
+    }
+    year = parsedYear;
+  }
+
+  const destination = resolve(outRaw ?? "./sec-ownership-data");
+  return {
+    help: false,
+    destination,
+    table,
+    year,
+    revision: revisionRaw,
+    sqlite,
+    sqlitePath: sqlitePathRaw !== undefined ? resolve(sqlitePathRaw) : undefined,
+  };
+}
+
+async function download(args: readonly string[]): Promise<void> {
+  const options = parseDownloadArgs(args);
+  if (options.help) {
+    console.log(USAGE);
+    return;
+  }
+
+  const { destination, table, year, revision, sqlite, sqlitePath } = options;
 
   const result = await downloadSecOwnershipDataset({
     destination,
     table,
     year,
-    revision: flag("revision") || undefined,
+    revision,
     onSnapshot: (snapshot) => {
       const tables = Object.entries(snapshot.tables)
         .map(([name, entry]) => `${name} ${entry!.rows.toLocaleString("en-US")} rows`)
@@ -84,12 +199,12 @@ async function download(): Promise<void> {
       `(${(result.bytes / 1e9).toFixed(2)} GB) in ${result.destination}`
   );
 
-  if (!has("sqlite")) {
+  if (!sqlite) {
     console.log("\nPass --sqlite to build a queryable database from these files.");
     return;
   }
 
-  const databasePath = resolve(flag("sqlite") || `${result.destination}/sec-ownership.db`);
+  const databasePath = sqlitePath ?? resolve(`${result.destination}/sec-ownership.db`);
   console.log(`\nBuilding ${databasePath} ...`);
   const built = await materializeSecOwnershipSqlite({
     datasetDirectory: result.destination,
@@ -105,19 +220,21 @@ async function download(): Promise<void> {
   console.log(`\nQuery it:\n  sqlite3 ${built.database} "SELECT transactionCode, count(*) FROM insider_transactions GROUP BY 1 ORDER BY 2 DESC LIMIT 5"`);
 }
 
-async function main(): Promise<void> {
-  const command = process.argv[2];
+export async function runCli(argv: readonly string[]): Promise<void> {
+  const command = argv[0];
   if (!command || command === "help" || command === "--help" || command === "-h") {
     console.log(USAGE);
     return;
   }
-  if (command === "download") return download();
+  if (command === "download") return download(argv.slice(1));
   console.error(`unknown command: ${command}\n`);
   console.log(USAGE);
   process.exitCode = 1;
 }
 
-main().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : error);
-  process.exitCode = 1;
-});
+if (require.main === module) {
+  runCli(process.argv.slice(2)).catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : error);
+    process.exitCode = 1;
+  });
+}

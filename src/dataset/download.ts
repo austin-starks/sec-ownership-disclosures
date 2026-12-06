@@ -9,8 +9,10 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdir, rename, stat, statfs, unlink, writeFile } from "node:fs/promises";
+import { mkdir, open, rename, stat, statfs, unlink, writeFile, type FileHandle } from "node:fs/promises";
 import { dirname, isAbsolute, posix, relative, resolve, sep } from "node:path";
+
+import { parseRetryAfterMs } from "../runtime/nodeHttp";
 
 export const PUBLIC_SEC_OWNERSHIP_DATASET = "austin-starks/sec-ownership-disclosures";
 const DEFAULT_REVISION = "main";
@@ -116,6 +118,9 @@ interface DownloadResponse {
   ok: boolean;
   status: number;
   statusText: string;
+  headers?: {
+    get?(name: string): string | null;
+  } | null;
   body?: {
     getReader?: () => DownloadBodyReader;
     cancel?: () => Promise<unknown>;
@@ -248,8 +253,9 @@ async function sha256OfFile(path: string): Promise<string> {
 
 async function availableBytes(path: string): Promise<number> {
   try {
-    const stats = await statfs(path);
-    return Number(stats.bsize) * Number(stats.bavail);
+    const stats = await statfs(path, { bigint: true });
+    const bytes = stats.bavail * stats.bsize;
+    return bytes > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(bytes);
   } catch {
     return Number.POSITIVE_INFINITY;
   }
@@ -277,8 +283,8 @@ async function raceWithTimeout<T>(
   }
 }
 
-class SizeMismatchError extends Error {
-  public override readonly name = "SizeMismatchError";
+class IntegrityMismatchError extends Error {
+  public override readonly name = "IntegrityMismatchError";
 }
 
 function resolveInsideDirectory(rootDirectory: string, relativePath: string): string {
@@ -288,6 +294,17 @@ function resolveInsideDirectory(rootDirectory: string, relativePath: string): st
     throw new Error(`${relativePath} resolves outside ${rootDirectory}`);
   }
   return target;
+}
+
+async function writeAll(handle: FileHandle, chunk: Uint8Array): Promise<void> {
+  let offset = 0;
+  while (offset < chunk.byteLength) {
+    const { bytesWritten } = await handle.write(chunk, offset, chunk.byteLength - offset);
+    if (bytesWritten <= 0) {
+      throw new Error("Short write while streaming dataset file");
+    }
+    offset += bytesWritten;
+  }
 }
 
 async function readStreamWithInactivityTimeout(
@@ -326,7 +343,7 @@ async function readStreamWithInactivityTimeout(
         if (maxBytes !== undefined && totalBytes > maxBytes) {
           controller.abort();
           void reader.cancel?.().catch(() => undefined);
-          throw new SizeMismatchError(
+          throw new IntegrityMismatchError(
             `${url}: stream exceeded declared size (does not match the snapshot's ${maxBytes} bytes)`,
           );
         }
@@ -346,23 +363,116 @@ async function readStreamWithInactivityTimeout(
   }
 }
 
+interface StreamedFileResult {
+  temporaryPath: string;
+  bytesWritten: number;
+  sha256: string;
+}
+
+async function streamToTempFileWithInactivityTimeout(
+  reader: DownloadBodyReader,
+  controller: AbortController,
+  url: string,
+  timeoutMs: number,
+  maxBytes: number,
+  temporaryPath: string,
+): Promise<StreamedFileResult> {
+  const handle = await open(temporaryPath, "w");
+  const hash = createHash("sha256");
+  let totalBytes = 0;
+  let aborted = false;
+  let pendingWrite: Promise<void> = Promise.resolve();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let rejectStall: ((error: Error) => void) | undefined;
+
+  const stallPromise = new Promise<never>((_resolve, reject) => {
+    rejectStall = reject;
+  });
+  stallPromise.catch(() => undefined);
+
+  const armTimer = (): void => {
+    if (timer !== undefined) clearTimeout(timer);
+    timer = setTimeout(() => {
+      aborted = true;
+      controller.abort();
+      void reader.cancel?.().catch(() => undefined);
+      rejectStall?.(new Error(`download stalled for ${timeoutMs}ms: ${url}`));
+    }, timeoutMs);
+  };
+
+  const drain = async (): Promise<StreamedFileResult> => {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (aborted) return { temporaryPath, bytesWritten: totalBytes, sha256: "" };
+      if (done) {
+        return {
+          temporaryPath,
+          bytesWritten: totalBytes,
+          sha256: hash.digest("hex"),
+        };
+      }
+      if (value && value.byteLength > 0) {
+        armTimer();
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          aborted = true;
+          controller.abort();
+          void reader.cancel?.().catch(() => undefined);
+          throw new IntegrityMismatchError(
+            `${url}: stream exceeded declared size (does not match the snapshot's ${maxBytes} bytes)`,
+          );
+        }
+        hash.update(value);
+        pendingWrite = writeAll(handle, value);
+        await pendingWrite;
+      }
+    }
+  };
+
+  armTimer();
+  const draining = drain();
+  draining.catch(() => undefined);
+  let succeeded = false;
+  try {
+    const result = await Promise.race([draining, stallPromise]);
+    succeeded = true;
+    return result;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (!succeeded) {
+      aborted = true;
+      controller.abort();
+      await reader.cancel?.().catch(() => undefined);
+    }
+    reader.releaseLock?.();
+    await pendingWrite.catch(() => undefined);
+    await handle.close().catch(() => undefined);
+    if (!succeeded) {
+      await removePartial(temporaryPath);
+    }
+  }
+}
+
 function fallbackBodyTimeoutMs(timeoutMs: number, expectedBytes: number | undefined): number {
   if (!expectedBytes || expectedBytes <= 0) return timeoutMs;
   const sizeBasedMs = Math.ceil((expectedBytes / FALLBACK_MIN_BYTES_PER_SECOND) * 1000);
   return Math.max(timeoutMs, sizeBasedMs);
 }
 
+type DownloadAttemptOutcome<T> =
+  | { ok: true; value: T }
+  | { ok: false; retryable: boolean; retryAfterMs: number | null; error: Error };
+
 async function attemptDownload<T>(
   url: string,
   formatHttpError: (status: number, statusText: string) => string,
-  decode: {
-    fromBuffer: (buffer: Buffer) => T;
-    fromResponseFallback: (response: DownloadResponse) => Promise<T>;
-  },
+  consumeResponse: (
+    response: DownloadResponse,
+    controller: AbortController,
+  ) => Promise<T>,
   fetcher: DatasetFetcher,
   timeoutMs: number,
-  expectedBytes: number | undefined,
-): Promise<{ ok: true; value: T } | { ok: false; retryable: boolean; error: Error }> {
+): Promise<DownloadAttemptOutcome<T>> {
   const controller = new AbortController();
   try {
     // Phase 1: bound connection + response headers by `timeoutMs`.
@@ -376,43 +486,26 @@ async function attemptDownload<T>(
     );
 
     if (!response.ok) {
+      const retryAfterMs =
+        response.status === 429 || response.status === 503
+          ? parseRetryAfterMs(response.headers?.get?.("retry-after") ?? null)
+          : null;
       await response.body?.cancel?.().catch(() => undefined);
       return {
         ok: false,
         retryable: isRetryableHttpStatus(response.status),
+        retryAfterMs,
         error: new Error(formatHttpError(response.status, response.statusText)),
       };
     }
 
-    // Phase 2: stream body with an inactivity/stall timeout that resets on every
-    // arriving chunk so large progressing files (e.g. 270+ MB Parquet shards)
-    // finish cleanly while stalled transfers still abort and retry.
-    if (typeof response.body?.getReader === "function") {
-      const buffer = await readStreamWithInactivityTimeout(
-        response.body.getReader(),
-        controller,
-        url,
-        timeoutMs,
-        expectedBytes,
-      );
-      return { ok: true, value: decode.fromBuffer(buffer) };
-    }
-
-    // Fallback when a custom/mock response exposes only `text()`/`arrayBuffer()`.
-    const bodyTimeout = fallbackBodyTimeoutMs(timeoutMs, expectedBytes);
-    const value = await raceWithTimeout(
-      decode.fromResponseFallback(response),
-      bodyTimeout,
-      () => {
-        controller.abort();
-        return new Error(`request timed out after ${bodyTimeout}ms: ${url}`);
-      },
-    );
+    const value = await consumeResponse(response, controller);
     return { ok: true, value };
   } catch (error) {
     return {
       ok: false,
-      retryable: !(error instanceof SizeMismatchError),
+      retryable: !(error instanceof IntegrityMismatchError),
+      retryAfterMs: null,
       error: error instanceof Error ? error : new Error(String(error)),
     };
   }
@@ -426,20 +519,24 @@ function computeBackoffDelayMs(baseDelayMs: number, attempt: number): number {
   return floor + Math.floor(Math.random() * span);
 }
 
+function computeRetryDelayMs(baseDelayMs: number, attempt: number, retryAfterMs: number | null): number {
+  const backoff = computeBackoffDelayMs(baseDelayMs, attempt);
+  return retryAfterMs !== null ? Math.max(backoff, retryAfterMs) : backoff;
+}
+
 async function downloadWithRetry<T>(
   url: string,
   formatHttpError: (status: number, statusText: string) => string,
-  decode: {
-    fromBuffer: (buffer: Buffer) => T;
-    fromResponseFallback: (response: DownloadResponse) => Promise<T>;
-  },
+  consumeResponse: (
+    response: DownloadResponse,
+    controller: AbortController,
+  ) => Promise<T>,
   options: {
     fetcher: DatasetFetcher;
     timeoutMs: number;
     retries: number;
     retryDelayMs: number;
   },
-  expectedBytes?: number,
 ): Promise<T> {
   if (!Number.isInteger(options.retries) || options.retries < 0) {
     throw new Error(`retries must be a non-negative integer, got ${options.retries}`);
@@ -449,20 +546,144 @@ async function downloadWithRetry<T>(
     const outcome = await attemptDownload(
       url,
       formatHttpError,
-      decode,
+      consumeResponse,
       options.fetcher,
       options.timeoutMs,
-      expectedBytes,
     );
     if (outcome.ok) return outcome.value;
     if (!outcome.retryable) throw outcome.error;
     last = outcome.error;
     if (attempt < options.retries) {
-      const delayMs = computeBackoffDelayMs(options.retryDelayMs, attempt);
+      const delayMs = computeRetryDelayMs(options.retryDelayMs, attempt, outcome.retryAfterMs);
       await new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs));
     }
   }
   throw last ?? new Error(`Request failed: ${url}`);
+}
+
+async function downloadTextWithRetry(
+  url: string,
+  formatHttpError: (status: number, statusText: string) => string,
+  options: {
+    fetcher: DatasetFetcher;
+    timeoutMs: number;
+    retries: number;
+    retryDelayMs: number;
+  },
+): Promise<string> {
+  return downloadWithRetry(
+    url,
+    formatHttpError,
+    async (response, controller) => {
+      if (typeof response.body?.getReader === "function") {
+        const buffer = await readStreamWithInactivityTimeout(
+          response.body.getReader(),
+          controller,
+          url,
+          options.timeoutMs,
+        );
+        return buffer.toString("utf8");
+      }
+      return raceWithTimeout(
+        response.text(),
+        options.timeoutMs,
+        () => {
+          controller.abort();
+          return new Error(`request timed out after ${options.timeoutMs}ms: ${url}`);
+        },
+      );
+    },
+    options,
+  );
+}
+
+async function downloadVerifiedFileToTarget(
+  url: string,
+  file: DatasetFile,
+  target: string,
+  options: {
+    fetcher: DatasetFetcher;
+    timeoutMs: number;
+    retries: number;
+    retryDelayMs: number;
+  },
+): Promise<number> {
+  const streamed = await downloadWithRetry<StreamedFileResult>(
+    url,
+    (status, statusText) => `${file.publicPath}: HTTP ${status} ${statusText}`,
+    async (response, controller) => {
+      // Unique partial temp file beside the target so an interrupted or
+      // concurrent download never leaves a truncated file in place.
+      const temporaryPath = `${target}.partial-${process.pid}-${randomUUID()}`;
+      let result: StreamedFileResult;
+      if (typeof response.body?.getReader === "function") {
+        // Stream directly to disk while hashing SHA-256 incrementally so
+        // 270MB+ Parquet shards never accumulate in V8 heap / Buffer memory.
+        result = await streamToTempFileWithInactivityTimeout(
+          response.body.getReader(),
+          controller,
+          url,
+          options.timeoutMs,
+          file.size,
+          temporaryPath,
+        );
+      } else {
+        // Fallback when a custom/mock response exposes only `arrayBuffer()`.
+        const bodyTimeout = fallbackBodyTimeoutMs(options.timeoutMs, file.size);
+        const buffer = Buffer.from(
+          await raceWithTimeout(
+            response.arrayBuffer(),
+            bodyTimeout,
+            () => {
+              controller.abort();
+              return new Error(`request timed out after ${bodyTimeout}ms: ${url}`);
+            },
+          ),
+        );
+        if (buffer.byteLength !== file.size) {
+          throw new IntegrityMismatchError(
+            `${file.publicPath}: size ${buffer.byteLength} does not match the snapshot's ${file.size}`,
+          );
+        }
+        const sha256 = createHash("sha256").update(buffer).digest("hex");
+        if (sha256 !== file.sha256) {
+          throw new IntegrityMismatchError(
+            `${file.publicPath}: sha256 ${sha256} does not match the snapshot's ${file.sha256}`,
+          );
+        }
+        try {
+          await writeFile(temporaryPath, buffer);
+        } catch (error) {
+          await removePartial(temporaryPath);
+          throw error;
+        }
+        result = { temporaryPath, bytesWritten: buffer.byteLength, sha256 };
+      }
+
+      if (result.bytesWritten !== file.size) {
+        await removePartial(result.temporaryPath);
+        throw new IntegrityMismatchError(
+          `${file.publicPath}: size ${result.bytesWritten} does not match the snapshot's ${file.size}`,
+        );
+      }
+      if (result.sha256 !== file.sha256) {
+        await removePartial(result.temporaryPath);
+        throw new IntegrityMismatchError(
+          `${file.publicPath}: sha256 ${result.sha256} does not match the snapshot's ${file.sha256}`,
+        );
+      }
+      return result;
+    },
+    options,
+  );
+
+  try {
+    await rename(streamed.temporaryPath, target);
+  } catch (error) {
+    await removePartial(streamed.temporaryPath);
+    throw error;
+  }
+  return streamed.bytesWritten;
 }
 
 /**
@@ -500,15 +721,11 @@ export async function downloadSecOwnershipDataset(
   const root = resolve(destination);
   const requestOptions = { fetcher, timeoutMs, retries, retryDelayMs };
 
-  const snapshotText = await downloadWithRetry(
+  const snapshotText = await downloadTextWithRetry(
     datasetUrl(dataset, revision, "snapshot.json"),
     (status, statusText) =>
       `snapshot.json: HTTP ${status} ${statusText}. ` +
       `The dataset may not be published yet — build your own lake with sec-backfill instead.`,
-    {
-      fromBuffer: (buffer) => buffer.toString("utf8"),
-      fromResponseFallback: (response) => response.text(),
-    },
     requestOptions,
   );
   const snapshot = parseSecOwnershipDatasetSnapshot(JSON.parse(snapshotText));
@@ -565,38 +782,15 @@ export async function downloadSecOwnershipDataset(
       // Absent or unreadable: download it below.
     }
 
-    const body = await downloadWithRetry(
+    const bytesWritten = await downloadVerifiedFileToTarget(
       datasetUrl(dataset, revision, file.publicPath),
-      (status, statusText) => `${file.publicPath}: HTTP ${status} ${statusText}`,
-      {
-        fromBuffer: (buffer) => buffer,
-        fromResponseFallback: async (response) => Buffer.from(await response.arrayBuffer()),
-      },
+      file,
+      target,
       requestOptions,
-      file.size,
     );
-    if (body.byteLength !== file.size) {
-      throw new Error(
-        `${file.publicPath}: size ${body.byteLength} does not match the snapshot's ${file.size}`,
-      );
-    }
-    const digest = createHash("sha256").update(body).digest("hex");
-    if (digest !== file.sha256) {
-      throw new Error(`${file.publicPath}: sha256 ${digest} does not match the snapshot's ${file.sha256}`);
-    }
-    // Write beside the target with a unique temp name, then rename: an
-    // interrupted or concurrent download never leaves a truncated file.
-    const temporary = `${target}.partial-${process.pid}-${randomUUID()}`;
-    try {
-      await writeFile(temporary, body);
-      await rename(temporary, target);
-    } catch (error) {
-      await removePartial(temporary);
-      throw error;
-    }
     downloadedFiles += 1;
-    bytes += body.byteLength;
-    onProgress?.(`downloaded ${file.publicPath} (${(body.byteLength / 1e6).toFixed(1)} MB)`);
+    bytes += bytesWritten;
+    onProgress?.(`downloaded ${file.publicPath} (${(bytesWritten / 1e6).toFixed(1)} MB)`);
   }
 
   const snapshotTarget = resolve(root, "snapshot.json");

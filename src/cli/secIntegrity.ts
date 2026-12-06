@@ -20,9 +20,31 @@ import { parseThirteenFDataset } from "../extraction/infoTable";
 import { checkHoldingsWindow, type HoldingsWindowIntegrity } from "../integrity/holdingsChecks";
 import { checkInsiderWindow, type InsiderWindowIntegrity } from "../integrity/insiderChecks";
 
-function argValue(argv: string[], flag: string): string | null {
-  const index = argv.indexOf(flag);
-  return index >= 0 && index + 1 < argv.length ? (argv[index + 1] as string) : null;
+interface ParsedFlag {
+  present: boolean;
+  value: string | null;
+}
+
+function parseFlag(argv: readonly string[], flag: string): ParsedFlag {
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === undefined) continue;
+    if (token === flag) {
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("--")) {
+        return { present: true, value: null };
+      }
+      return { present: true, value: next };
+    }
+    if (token.startsWith(`${flag}=`)) {
+      return { present: true, value: token.slice(flag.length + 1) };
+    }
+  }
+  return { present: false, value: null };
+}
+
+function argValue(argv: readonly string[], flag: string): string | null {
+  return parseFlag(argv, flag).value;
 }
 
 function envValue(env: NodeJS.ProcessEnv, name: string): string | null {
@@ -42,6 +64,40 @@ export interface IntegrityCliOptions {
   tigrisPrefix: string;
 }
 
+export interface IntegrityReport {
+  dataset: "form345" | "form13f";
+  roundId: string;
+  windows: number;
+  totalFilings: number;
+  totalRows: number;
+  distinctAccessions: number | null;
+  multiWindowAccessions: number;
+  boundaryOverlaps: string[];
+  unreceiptedRaw: string[];
+  insider: {
+    duplicateFilingKeys: string[];
+    orphanTransactions: number;
+    transactionCodes: Record<string, number>;
+    futureDatedTransactions: number;
+    nullTickerTransactions: number;
+    nullSharesTransactions: number;
+    negativeAmounts: number;
+    amendmentsWithoutOriginalDate: number;
+  } | null;
+  holdings: {
+    duplicateHoldingKeys: string[];
+    orphanHoldings: number;
+    submissionTypes: Record<string, number>;
+    noticeFilingsWithHoldings: number;
+    nullManagerFilings: number;
+    nullIssuerHoldings: number;
+    zeroPositionHoldings: number;
+    placeholderCusips: number;
+    figiCoverage: number;
+    putCall: Record<string, number>;
+  } | null;
+}
+
 export function parseIntegrityOptions(
   argv: string[],
   env: NodeJS.ProcessEnv = process.env,
@@ -52,8 +108,25 @@ export function parseIntegrityOptions(
   if (store !== "tigris" && store !== "fs") throw new Error("--store must be tigris or fs");
   const roundId = argValue(argv, "--round") ?? "";
   if (!roundId) throw new Error("--round is required (receipts to cross-check)");
-  const maxWindowsRaw = argValue(argv, "--max-windows");
-  const maxWindows = maxWindowsRaw !== null ? Number(maxWindowsRaw) : null;
+
+  const maxWindowsFlag = parseFlag(argv, "--max-windows");
+  let maxWindows: number | null = null;
+  if (maxWindowsFlag.present) {
+    const raw = maxWindowsFlag.value;
+    if (raw === null || raw.trim() === "") {
+      throw new Error("--max-windows requires a positive integer");
+    }
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new Error(`--max-windows must be a positive integer, got "${raw}"`);
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+      throw new Error(`--max-windows must be a positive integer, got "${raw}"`);
+    }
+    maxWindows = parsed;
+  }
+
   const tigrisBucket =
     argValue(argv, "--tigris-bucket")?.trim() ||
     envValue(env, "TIGRIS_BUCKET") ||
@@ -85,6 +158,42 @@ export function parseIntegrityOptions(
 }
 
 /**
+ * Returns human-readable descriptions of structural integrity violations in an
+ * audit report. Measured SEC data quirks that are intentionally preserved
+ * verbatim (e.g. future-dated transactions, null tickers, 13F-NT with holdings,
+ * placeholder CUSIPs) are reported for visibility and do not fail the gate.
+ */
+export function integrityViolations(report: IntegrityReport): string[] {
+  const violations: string[] = [];
+  if (report.boundaryOverlaps.length > 0) {
+    violations.push(`boundary overlaps detected (${report.boundaryOverlaps.length})`);
+  }
+  if (report.unreceiptedRaw.length > 0) {
+    violations.push(`unreceipted raw windows detected (${report.unreceiptedRaw.length})`);
+  }
+  if (report.insider) {
+    if (report.insider.duplicateFilingKeys.length > 0) {
+      violations.push(`duplicate insider filing keys detected (${report.insider.duplicateFilingKeys.length})`);
+    }
+    if (report.insider.orphanTransactions > 0) {
+      violations.push(`orphan insider transactions detected (${report.insider.orphanTransactions})`);
+    }
+    if (report.insider.negativeAmounts > 0) {
+      violations.push(`negative insider transaction amounts detected (${report.insider.negativeAmounts})`);
+    }
+  }
+  if (report.holdings) {
+    if (report.holdings.duplicateHoldingKeys.length > 0) {
+      violations.push(`duplicate 13F holding keys detected (${report.holdings.duplicateHoldingKeys.length})`);
+    }
+    if (report.holdings.orphanHoldings > 0) {
+      violations.push(`orphan 13F holdings detected (${report.holdings.orphanHoldings})`);
+    }
+  }
+  return violations;
+}
+
+/**
  * The label is the path segment between the raw prefix and the content hash —
  * opaque to this runner, so a new naming era can never silently drop windows
  * again (the classic-`2013q2_form13f` stems did not match the old regex and 43
@@ -100,18 +209,21 @@ function labelFromKey(key: string, rawPrefix: string): string | null {
   return label;
 }
 
-async function main(): Promise<void> {
-  const options = parseIntegrityOptions(process.argv.slice(2));
+export async function runIntegrityAudit(
+  options: IntegrityCliOptions,
+  storeOverride?: DataStore,
+): Promise<{ report: IntegrityReport; violations: string[] }> {
   const { dataset, roundId, run, maxWindows } = options;
   const store: DataStore =
-    options.store === "fs"
+    storeOverride ??
+    (options.store === "fs"
       ? new FileDataStore(options.fsRoot)
       : new S3DataStore({
           bucket: options.tigrisBucket,
           endpoint: options.tigrisEndpoint,
           region: "auto",
           keyPrefix: options.tigrisPrefix,
-        });
+        }));
 
   const rawPrefix = dataset === "form345" ? "raw/sec345/datasets" : "raw/sec13f/datasets";
   const rawObjects = await store.list(rawPrefix);
@@ -198,7 +310,7 @@ async function main(): Promise<void> {
     return merged;
   };
 
-  const report = {
+  const report: IntegrityReport = {
     dataset,
     roundId,
     windows: labels.length,
@@ -248,6 +360,19 @@ async function main(): Promise<void> {
   } else {
     console.log("(DRY RUN — report not written)");
   }
+
+  const violations = integrityViolations(report);
+  if (violations.length > 0) {
+    console.error(`integrity check failed: ${violations.join("; ")}`);
+    process.exitCode = 1;
+  }
+
+  return { report, violations };
+}
+
+async function main(): Promise<void> {
+  const options = parseIntegrityOptions(process.argv.slice(2));
+  await runIntegrityAudit(options);
 }
 
 if (require.main === module) {

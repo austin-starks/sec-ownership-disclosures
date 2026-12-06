@@ -351,4 +351,107 @@ describe("form4Xml", () => {
     expect(parsedProse.filings).toHaveLength(2);
     expect(parsedProse.transactions).toHaveLength(1);
   });
+
+  it("allows blank or omitted issuerName and rptOwnerName when valid CIKs are present (Trupanion 2020 shape)", () => {
+    const trupanionBlankNames = `${header("0001371285-20-000042", "20200615163512", "4")}
+<DOCUMENT>
+<TYPE>4
+<TEXT>
+<XML>
+<?xml version="1.0"?>
+<ownershipDocument>
+    <schemaVersion>X0306</schemaVersion>
+    <documentType>4</documentType>
+    <periodOfReport>2020-06-12</periodOfReport>
+    <issuer>
+        <issuerCik>0001371285</issuerCik>
+        <issuerName>   </issuerName>
+        <issuerTradingSymbol>TRUP</issuerTradingSymbol>
+    </issuer>
+    <reportingOwner>
+        <reportingOwnerId>
+            <rptOwnerCik>0001610754</rptOwnerCik>
+            <rptOwnerName></rptOwnerName>
+        </reportingOwnerId>
+        <reportingOwnerRelationship>
+            <isDirector>1</isDirector>
+            <isOfficer>0</isOfficer>
+            <isTenPercentOwner>0</isTenPercentOwner>
+            <isOther>0</isOther>
+        </reportingOwnerRelationship>
+    </reportingOwner>
+    <nonDerivativeTable>
+        <nonDerivativeTransaction>
+            <securityTitle><value>Common Stock</value></securityTitle>
+            <transactionDate><value>2020-06-12</value></transactionDate>
+            <transactionCoding>
+                <transactionFormType>4</transactionFormType>
+                <transactionCode>P</transactionCode>
+                <equitySwapInvolved>0</equitySwapInvolved>
+            </transactionCoding>
+            <transactionAmounts>
+                <transactionShares><value>1000</value></transactionShares>
+                <transactionPricePerShare><value>38.50</value></transactionPricePerShare>
+                <transactionAcquiredDisposedCode><value>A</value></transactionAcquiredDisposedCode>
+            </transactionAmounts>
+            <postTransactionAmounts>
+                <sharesOwnedFollowingTransaction><value>15000</value></sharesOwnedFollowingTransaction>
+            </postTransactionAmounts>
+            <ownershipNature>
+                <directOrIndirectOwnership><value>D</value></directOrIndirectOwnership>
+            </ownershipNature>
+        </nonDerivativeTransaction>
+    </nonDerivativeTable>
+</ownershipDocument>
+</XML>
+</TEXT>
+</DOCUMENT>
+</SEC-DOCUMENT>`;
+
+    const parsedBlank = parseEdgarOwnershipSubmission(trupanionBlankNames, "raw/trupanion-2020.txt");
+    expect(parsedBlank.filings).toHaveLength(1);
+    expect(parsedBlank.filings[0]).toMatchObject({
+      accession: "0001371285-20-000042",
+      formType: "4",
+      issuerCik: "0001371285",
+      issuerName: null,
+      issuerTicker: "TRUP",
+      resolvedTicker: "TRUP",
+      ownerCik: "0001610754",
+      ownerName: null,
+      isDirector: true,
+    });
+    expect(parsedBlank.transactions).toHaveLength(1);
+    expect(parsedBlank.transactions[0]).toMatchObject({
+      accession: "0001371285-20-000042",
+      issuerCik: "0001371285",
+      transactionCode: "P",
+      shares: 1000,
+      pricePerShare: 38.5,
+    });
+
+    // Also accepts completely omitted <issuerName> and <rptOwnerName> elements.
+    const omittedNames = trupanionBlankNames
+      .replace("<issuerName>   </issuerName>", "")
+      .replace("<rptOwnerName></rptOwnerName>", "");
+    const parsedOmitted = parseEdgarOwnershipSubmission(omittedNames, "raw/trupanion-omitted.txt");
+    expect(parsedOmitted.filings[0]).toMatchObject({
+      issuerCik: "0001371285",
+      issuerName: null,
+      ownerCik: "0001610754",
+      ownerName: null,
+    });
+  });
+
+  it("still rejects submissions missing required identifiers (documentType, issuerCik, rptOwnerCik)", () => {
+    expect(() =>
+      parseEdgarOwnershipSubmission(ANTERIX_4A.replace("<documentType>4/A</documentType>", "<documentType></documentType>"), "raw"),
+    ).toThrow(/missing documentType or issuerCik/);
+    expect(() =>
+      parseEdgarOwnershipSubmission(ANTERIX_4A.replace("<issuerCik>0001304492</issuerCik>", "<issuerCik>  </issuerCik>"), "raw"),
+    ).toThrow(/missing documentType or issuerCik/);
+    expect(() =>
+      parseEdgarOwnershipSubmission(ANTERIX_4A.replace("<rptOwnerCik>0001669943</rptOwnerCik>", "<rptOwnerCik></rptOwnerCik>"), "raw"),
+    ).toThrow(/owner without CIK/);
+  });
 });

@@ -194,9 +194,11 @@ export function parseEdgarOwnershipSubmission(
 
   const formType = childText(document, ["documentType"]);
   const issuerCik = childText(document, ["issuer", "issuerCik"]);
+  // Names are labels, never keys (e.g., real SEC Form 4 filings with valid CIKs
+  // and blank/omitted issuerName or rptOwnerName). Match form345Dataset.ts.
   const issuerName = childText(document, ["issuer", "issuerName"]);
-  if (!formType || !issuerCik || !issuerName) {
-    throw new Error(`ownershipDocument ${accession} is missing documentType, issuerCik or issuerName`);
+  if (!formType || !issuerCik) {
+    throw new Error(`ownershipDocument ${accession} is missing documentType or issuerCik`);
   }
   const issuerTicker = childText(document, ["issuer", "issuerTradingSymbol"]);
   const resolvedTicker = resolveIssuerTicker(issuerTicker);
@@ -209,7 +211,7 @@ export function parseEdgarOwnershipSubmission(
       const owner = $(element);
       const ownerCik = childText(owner, ["reportingOwnerId", "rptOwnerCik"]);
       const ownerName = childText(owner, ["reportingOwnerId", "rptOwnerName"]);
-      if (!ownerCik || !ownerName) throw new Error(`ownershipDocument ${accession} has an owner without CIK or name`);
+      if (!ownerCik) throw new Error(`ownershipDocument ${accession} has an owner without CIK`);
       const relationship = (name: string): string[] => ["reportingOwnerRelationship", name];
       const officerTitle = childText(owner, relationship("officerTitle"));
       return {
